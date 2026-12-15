@@ -633,6 +633,239 @@ stdlib_json_encodable_test() ->
             ok
     end.
 
+prebuilt_nif_fetcher_test() ->
+    case filelib:is_regular("scripts/fetch_nif.erl") of
+        false ->
+            ok;
+        true ->
+            ok = load_fetch_nif_module("scripts/fetch_nif.erl"),
+            %% Target detection across all 6 prebuilt triples
+            ?assertEqual({ok, "x86_64-linux-gnu"}, fetch_nif:detect_target({{unix, linux}, gnu}, "x86_64-pc-linux-gnu")),
+            ?assertEqual({ok, "aarch64-linux-gnu"}, fetch_nif:detect_target({{unix, linux}, gnu}, "aarch64-unknown-linux-gnu")),
+            ?assertEqual({ok, "x86_64-linux-musl"}, fetch_nif:detect_target({{unix, linux}, musl}, "x86_64-alpine-linux-musl")),
+            ?assertEqual({ok, "aarch64-linux-musl"}, fetch_nif:detect_target({{unix, linux}, musl}, "aarch64-alpine-linux-musl")),
+            ?assertEqual({ok, "aarch64-apple-darwin"}, fetch_nif:detect_target({{unix, darwin}, none}, "aarch64-apple-darwin24.0.0")),
+            ?assertEqual({ok, "x86_64-apple-darwin"}, fetch_nif:detect_target({{unix, darwin}, none}, "x86_64-apple-darwin23.0.0")),
+            ?assertMatch({error, _}, fetch_nif:detect_target({{win32, nt}, none}, "x86_64-pc-win32")),
+
+            %% NIF ABI forward compatibility (2.16 artifact loads on 2.16+)
+            ?assertEqual(true, fetch_nif:nif_abi_compatible("2.16")),
+            ?assertEqual(true, fetch_nif:nif_abi_compatible("2.17")),
+            ?assertEqual(false, fetch_nif:nif_abi_compatible("2.15")),
+            ?assertEqual(false, fetch_nif:nif_abi_compatible("3.0")),
+
+            %% Checksum parser (standard sha256sum format, comments, '*' binary marker, uppercase)
+            ShaA = string:copies("a", 64),
+            ShaB = string:copies("b", 64),
+            Checksums = fetch_nif:parse_checksums(iolist_to_binary([
+                "# comment\n\n",
+                string:uppercase(ShaA), "  silico_cpu-nif-2.16-x86_64-linux-gnu.tar.gz\n",
+                ShaB, " *silico_cpu-nif-2.16-aarch64-apple-darwin.tar.gz\n",
+                "short_bad_hash  ignored.tar.gz\n"
+            ])),
+            ?assertEqual(ShaA, maps:get("silico_cpu-nif-2.16-x86_64-linux-gnu.tar.gz", Checksums)),
+            ?assertEqual(ShaB, maps:get("silico_cpu-nif-2.16-aarch64-apple-darwin.tar.gz", Checksums)),
+            ?assertNot(maps:is_key("ignored.tar.gz", Checksums)),
+
+            %% Proxy URI and NO_PROXY matching
+            ?assertEqual(none, fetch_nif:parse_proxy_uri("")),
+            ?assertEqual(
+                {ok, #{host => "proxy.corp", port => 8080, userinfo => ""}},
+                fetch_nif:parse_proxy_uri("http://proxy.corp:8080")
+            ),
+            ?assertEqual(
+                {ok, #{host => "proxy.corp", port => 8443, userinfo => "alice:secret"}},
+                fetch_nif:parse_proxy_uri("https://alice:secret@proxy.corp:8443")
+            ),
+            ?assertEqual(true, fetch_nif:host_bypassed("objects.githubusercontent.com", ".githubusercontent.com")),
+            ?assertEqual(true, fetch_nif:host_bypassed("github.com", "localhost,github.com:443")),
+            ?assertEqual(true, fetch_nif:host_bypassed("anything.example", "*")),
+            ?assertEqual(false, fetch_nif:host_bypassed("github.com", "gitlab.com,internal.local")),
+
+            %% Cross-compilation guard
+            ?assertEqual(false, fetch_nif:is_cross_compiling(#{})),
+            ?assertEqual(false, fetch_nif:is_cross_compiling(#{mix_target => "host"})),
+            ?assertEqual(true, fetch_nif:is_cross_compiling(#{crosscompile => "aarch64-linux-gnu-"})),
+            ?assertEqual(true, fetch_nif:is_cross_compiling(#{mix_target => "rpi5"})),
+            ?assertEqual(true, fetch_nif:is_cross_compiling(#{rebar_target => "wasm32"})),
+
+            %% Safe in-memory tar.gz extraction (accepts silico_cpu_nif.so, rejects traversal)
+            FakeSo = <<"ELF_OR_MACHO_TEST_PAYLOAD">>,
+            ValidTarGz = make_tar_gz([{"silico_cpu_nif.so", FakeSo}]),
+            ?assertEqual({ok, FakeSo}, fetch_nif:extract_so_from_tar_gz(ValidTarGz)),
+            DotTarGz = make_tar_gz([{"./silico_cpu_nif.so", FakeSo}]),
+            ?assertEqual({ok, FakeSo}, fetch_nif:extract_so_from_tar_gz(DotTarGz)),
+            EvilTarGz = make_tar_gz([{"../silico_cpu_nif.so", FakeSo}]),
+            ?assertMatch({error, _}, fetch_nif:extract_so_from_tar_gz(EvilTarGz)),
+
+            %% Live local HTTP + 302 redirect + SHA-256 verification + offline cache + tamper rejection
+            run_live_fetch_e2e(ValidTarGz, FakeSo)
+    end.
+
+load_fetch_nif_module(Path) ->
+    {ok, Bin} = file:read_file(Path),
+    %% Strip shebang and %%! escript header lines before compiling in-memory
+    Lines = binary:split(Bin, <<"\n">>, [global]),
+    Src = iolist_to_binary(lists:join(<<"\n">>, [
+        case L of
+            <<"#!", _/binary>> -> <<"%% shebang">>;
+            <<"%%!", _/binary>> -> <<"%% escript_flags">>;
+            _ -> L
+        end
+        || L <- Lines
+    ])),
+    TmpSrc = filename:join(tmp_base_dir(), "fetch_nif_" ++ integer_to_list(erlang:unique_integer([positive])) ++ ".erl"),
+    ok = file:write_file(TmpSrc, Src),
+    try
+        {ok, fetch_nif, Beam} = compile:file(TmpSrc, [binary, return_errors]),
+        {module, fetch_nif} = code:load_binary(fetch_nif, TmpSrc, Beam),
+        ok
+    after
+        _ = file:delete(TmpSrc)
+    end.
+
+make_tar_gz(Entries) ->
+    TmpTar = filename:join(tmp_base_dir(), "silico_test_" ++ integer_to_list(erlang:unique_integer([positive])) ++ ".tar.gz"),
+    try
+        ok = erl_tar:create(TmpTar, Entries, [compressed]),
+        {ok, Bin} = file:read_file(TmpTar),
+        Bin
+    after
+        _ = file:delete(TmpTar)
+    end.
+
+run_live_fetch_e2e(TarGzBin, ExpectedSo) ->
+    SysArch = erlang:system_info(system_architecture),
+    Libc =
+        case os:type() of
+            {unix, linux} ->
+                case prim_file:read_file("/proc/self/maps") of
+                    {ok, M} ->
+                        case binary:match(M, [<<"ld-musl">>, <<"libc.musl">>]) of
+                            nomatch -> gnu;
+                            _ -> musl
+                        end;
+                    _ -> gnu
+                end;
+            _ -> none
+        end,
+    case fetch_nif:detect_target({os:type(), Libc}, SysArch) of
+        {ok, Target} ->
+            Filename = "silico_cpu-nif-2.16-" ++ Target ++ ".tar.gz",
+            GoodSha = fetch_nif:sha256_hex(TarGzBin),
+            BadSha = string:copies("0", 64),
+            WorkDir = filename:join(tmp_base_dir(), "silico_fetch_e2e_" ++ integer_to_list(erlang:unique_integer([positive]))),
+            Priv1 = filename:join(WorkDir, "priv1"),
+            Priv2 = filename:join(WorkDir, "priv2"),
+            Priv3 = filename:join(WorkDir, "priv3"),
+            CacheDir = filename:join(WorkDir, "cache"),
+            ok = filelib:ensure_dir(filename:join(WorkDir, "src/dummy")),
+            {ok, AppSrc} = file:read_file("src/silico_cpu.app.src"),
+            ok = file:write_file(filename:join([WorkDir, "src", "silico_cpu.app.src"]), AppSrc),
+            ok = file:write_file(filename:join(WorkDir, "checksums.sha256"), iolist_to_binary([GoodSha, "  ", Filename, "\n"])),
+            {ListenSock, Port, ServerPid} = start_test_http_server(Filename, TarGzBin),
+            OldBase = os:getenv("SILICO_CPU_PREBUILT_BASE_URL"),
+            OldCache = os:getenv("SILICO_CPU_PREBUILT_CACHE_DIR"),
+            OldBuild = os:getenv("SILICO_CPU_BUILD_FROM_SOURCE"),
+            try
+                os:putenv("SILICO_CPU_PREBUILT_BASE_URL", "http://127.0.0.1:" ++ integer_to_list(Port)),
+                os:putenv("SILICO_CPU_PREBUILT_CACHE_DIR", CacheDir),
+                os:unsetenv("SILICO_CPU_BUILD_FROM_SOURCE"),
+
+                %% 1) Live download via 302 redirect -> 200 -> SHA-256 verified -> installed
+                ?assertEqual(ok, fetch_nif:fetch_into(WorkDir, Priv1)),
+                ?assertEqual({ok, ExpectedSo}, file:read_file(filename:join(Priv1, "silico_cpu_nif.so"))),
+
+                %% 2) Stop HTTP server -> offline cache hit succeeds
+                stop_test_http_server(ListenSock, ServerPid),
+                ?assertEqual(ok, fetch_nif:fetch_into(WorkDir, Priv2)),
+                ?assertEqual({ok, ExpectedSo}, file:read_file(filename:join(Priv2, "silico_cpu_nif.so"))),
+
+                %% 3) Wrong SHA-256 -> strict fail-closed rejection (no file written)
+                {ListenSock2, Port2, ServerPid2} = start_test_http_server(Filename, TarGzBin),
+                try
+                    os:putenv("SILICO_CPU_PREBUILT_BASE_URL", "http://127.0.0.1:" ++ integer_to_list(Port2)),
+                    ok = file:write_file(filename:join(WorkDir, "checksums.sha256"), iolist_to_binary([BadSha, "  ", Filename, "\n"])),
+                    ?assertMatch({error, "SHA-256 mismatch" ++ _}, fetch_nif:fetch_into(WorkDir, Priv3)),
+                    ?assertEqual(false, filelib:is_regular(filename:join(Priv3, "silico_cpu_nif.so")))
+                after
+                    stop_test_http_server(ListenSock2, ServerPid2)
+                end
+            after
+                restore_env("SILICO_CPU_PREBUILT_BASE_URL", OldBase),
+                restore_env("SILICO_CPU_PREBUILT_CACHE_DIR", OldCache),
+                restore_env("SILICO_CPU_BUILD_FROM_SOURCE", OldBuild),
+                catch stop_test_http_server(ListenSock, ServerPid),
+                _ = file:del_dir_r(WorkDir)
+            end;
+        {error, _} ->
+            ok
+    end.
+
+start_test_http_server(Filename, Body) ->
+    {ok, LSock} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {packet, line}, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(LSock),
+    Pid = spawn(fun() -> accept_loop(LSock, Port, Filename, Body) end),
+    {LSock, Port, Pid}.
+
+stop_test_http_server(LSock, Pid) ->
+    _ = catch gen_tcp:close(LSock),
+    _ = catch exit(Pid, kill),
+    ok.
+
+accept_loop(LSock, Port, Filename, Body) ->
+    case gen_tcp:accept(LSock) of
+        {ok, Sock} ->
+            spawn(fun() -> serve_http(Sock, Port, Filename, Body) end),
+            accept_loop(LSock, Port, Filename, Body);
+        _ ->
+            ok
+    end.
+
+serve_http(Sock, Port, Filename, Body) ->
+    try
+        case gen_tcp:recv(Sock, 0, 2000) of
+            {ok, ReqLine} ->
+                drain_headers(Sock),
+                Target1 = list_to_binary("GET /" ++ Filename ++ " "),
+                Target2 = list_to_binary("GET /cdn/" ++ Filename ++ " "),
+                Resp =
+                    case {binary:match(ReqLine, Target1), binary:match(ReqLine, Target2)} of
+                        {{0, _}, _} ->
+                            Loc = "http://127.0.0.1:" ++ integer_to_list(Port) ++ "/cdn/" ++ Filename,
+                            ["HTTP/1.1 302 Found\r\nLocation: ", Loc, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"];
+                        {_, {0, _}} ->
+                            ["HTTP/1.1 200 OK\r\nContent-Length: ", integer_to_list(byte_size(Body)),
+                             "\r\nConnection: close\r\n\r\n", Body];
+                        _ ->
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    end,
+                _ = gen_tcp:send(Sock, Resp);
+            _ ->
+                ok
+        end
+    after
+        _ = gen_tcp:close(Sock)
+    end.
+
+drain_headers(Sock) ->
+    case gen_tcp:recv(Sock, 0, 2000) of
+        {ok, <<"\r\n">>} -> ok;
+        {ok, <<"\n">>} -> ok;
+        {ok, _} -> drain_headers(Sock);
+        _ -> ok
+    end.
+
+tmp_base_dir() ->
+    case os:getenv("TMPDIR") of
+        false -> "/tmp";
+        "" -> "/tmp";
+        D -> D
+    end.
+
+restore_env(Key, false) -> os:unsetenv(Key);
+restore_env(Key, Val) -> os:putenv(Key, Val).
+
 assert_erts_accepts_sct(SctBin) ->
     case os:find_executable("erl") of
         false ->

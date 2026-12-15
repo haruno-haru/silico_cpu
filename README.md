@@ -351,7 +351,7 @@ NIF opt-out precedence (highest to lowest):
 2. `SILICO_CPU_PURE_ERLANG` (same tri-state override)
 3. `MIX_TARGET` or `REBAR_TARGET` containing `wasm`
 4. App config: `config :silico_cpu, nif: false` (Elixir `config.exs` / `runtime.exs`) or `[{silico_cpu, [{nif, false}]}]` (Erlang `sys.config`)
-5. Default: build and load NIF on Linux/macOS, falling back to `pure_erlang` if no C toolchain is available (`SILICO_CPU_REQUIRE_NIF=1` makes build failure fatal). `gleam build` does not invoke `Makefile` hooks, so pure-Gleam projects never compile C code by default.
+5. Default: download a SHA-256 verified prebuilt NIF (for `mix` and `rebar3` on Linux glibc/musl and macOS `aarch64`/`x86_64`, no C compiler required), falling back to local C compilation and then `pure_erlang` if no C toolchain is available. Set `SILICO_CPU_BUILD_FROM_SOURCE=1` to skip prebuilt downloads, or `SILICO_CPU_REQUIRE_NIF=1` to fail the build if the NIF cannot be installed. `gleam build` does not invoke `Makefile` hooks, so pure-Gleam projects run on `pure_erlang` without native hooks by default.
 
 ## Platform Support
 

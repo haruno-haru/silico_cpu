@@ -57,6 +57,7 @@ jobs:
       - name: Erlang (rebar3 + C NIF -Werror)
         env:
           SILICO_CPU_REQUIRE_NIF: "1"
+          SILICO_CPU_BUILD_FROM_SOURCE: "1"
           CFLAGS: "-Werror"
         run: |
           rebar3 eunit
@@ -96,6 +97,7 @@ jobs:
         env:
           MIX_ENV: test
           SILICO_CPU_REQUIRE_NIF: "1"
+          SILICO_CPU_BUILD_FROM_SOURCE: "1"
           CFLAGS: "-Werror"
         run: |
           rm -rf _build priv deps mix.lock

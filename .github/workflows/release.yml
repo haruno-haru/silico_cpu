@@ -1,0 +1,270 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version consistency across mix.exs, gleam.toml, app.src, and CHANGELOG.md
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) VERSION="${TAG#v}" ;;
+            *) echo "Tag must start with 'v' (got '$TAG')" >&2; exit 1 ;;
+          esac
+
+          MIX_VSN="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' mix.exs | head -n 1)"
+          GLEAM_VSN="$(sed -n 's/^version = "\([^"]*\)"/\1/p' gleam.toml | head -n 1)"
+          APP_VSN="$(sed -n 's/.*{vsn, "\([^"]*\)"}.*/\1/p' src/silico_cpu.app.src | head -n 1)"
+
+          echo "tag=$TAG version=$VERSION mix=$MIX_VSN gleam=$GLEAM_VSN app=$APP_VSN"
+          test "$MIX_VSN" = "$VERSION"
+          test "$GLEAM_VSN" = "$VERSION"
+          test "$APP_VSN" = "$VERSION"
+          grep -q "^## \[$VERSION\]" CHANGELOG.md
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux-gnu
+            os: ubuntu-24.04
+            image: hexpm/erlang:25.3.2.21-ubuntu-focal-20250404
+            libc: gnu
+            arch: x86_64
+          - target: aarch64-linux-gnu
+            os: ubuntu-24.04-arm
+            image: hexpm/erlang:25.3.2.21-ubuntu-focal-20250404
+            libc: gnu
+            arch: aarch64
+          - target: x86_64-linux-musl
+            os: ubuntu-24.04
+            image: hexpm/erlang:25.3.2.21-alpine-3.21.9
+            libc: musl
+            arch: x86_64
+          - target: aarch64-linux-musl
+            os: ubuntu-24.04-arm
+            image: hexpm/erlang:25.3.2.21-alpine-3.21.9
+            libc: musl
+            arch: aarch64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile NIF (OTP 25 / NIF 2.16) and test inside ${{ matrix.image }}
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.libc }}" = "gnu" ]; then
+            docker run --rm -v "$PWD:/work" -w /work "${{ matrix.image }}" sh -eu -c '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc make binutils >/dev/null
+              make CFLAGS="-Werror" PRIV_DIR=priv all
+              # Verify no GLIBC symbol exceeds 2.31 (Ubuntu 20.04 baseline)
+              BAD_GLIBC="$(readelf -W --version-info priv/silico_cpu_nif.so | grep -oE "GLIBC_[0-9]+\.[0-9]+" | sort -u | awk -F_ '\''{split($2,v,"."); if (v[1]>2 || (v[1]==2 && v[2]>31)) print $0}'\'')"
+              if [ -n "$BAD_GLIBC" ]; then
+                echo "GLIBC version too new: $BAD_GLIBC" >&2
+                exit 1
+              fi
+              if [ "${{ matrix.arch }}" = "aarch64" ]; then
+                readelf -W -l priv/silico_cpu_nif.so | grep LOAD
+                readelf -W -l priv/silico_cpu_nif.so | awk '\''$1 == "LOAD" { if ($NF != "0x10000") exit 1 }'\''
+              fi
+              mkdir -p ebin
+              erlc -Werror -o ebin src/*.erl test/silico_cpu_tests.erl
+              erl -noshell -pa ebin -eval "
+                true = silico_cpu:nif_loaded(),
+                ok = eunit:test(silico_cpu_tests),
+                halt(0).
+              "
+              rm -rf ebin
+              tar -C priv -czf "dist/silico_cpu-nif-2.16-${{ matrix.target }}.tar.gz" silico_cpu_nif.so
+            '
+          else
+            docker run --rm -v "$PWD:/work" -w /work "${{ matrix.image }}" sh -eu -c '
+              apk add --no-cache gcc musl-dev make binutils >/dev/null
+              make CFLAGS="-Werror" PRIV_DIR=priv all
+              if [ "${{ matrix.arch }}" = "aarch64" ]; then
+                readelf -W -l priv/silico_cpu_nif.so | grep LOAD
+                readelf -W -l priv/silico_cpu_nif.so | awk '\''$1 == "LOAD" { if ($NF != "0x10000") exit 1 }'\''
+              fi
+              mkdir -p ebin
+              erlc -Werror -o ebin src/*.erl test/silico_cpu_tests.erl
+              erl -noshell -pa ebin -eval "
+                true = silico_cpu:nif_loaded(),
+                {ok, T} = silico_cpu:topology(#{method => nif}),
+                <<\"musl\">> = maps:get(libc_abi, maps:get(host, T)),
+                ok = eunit:test(silico_cpu_tests),
+                halt(0).
+              "
+              rm -rf ebin
+              tar -C priv -czf "dist/silico_cpu-nif-2.16-${{ matrix.target }}.tar.gz" silico_cpu_nif.so
+            '
+          fi
+
+      - name: Verify forward compatibility on host OTP 28 (glibc targets)
+        if: matrix.libc == 'gnu'
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+
+      - name: Load-test NIF 2.16 binary on OTP 28
+        if: matrix.libc == 'gnu'
+        run: |
+          mkdir -p ebin
+          erlc -Werror -o ebin src/*.erl test/silico_cpu_tests.erl
+          erl -noshell -pa ebin -eval '
+            true = silico_cpu:nif_loaded(),
+            ok = eunit:test(silico_cpu_tests),
+            halt(0).
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nif-${{ matrix.target }}
+          path: dist/silico_cpu-nif-2.16-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (aarch64 & x86_64)
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up OTP 25 (NIF 2.16)
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "25.3.2.21"
+
+      - name: Build aarch64-apple-darwin and x86_64-apple-darwin NIFs
+        run: |
+          mkdir -p dist priv_arm64 priv_x86_64
+          ERTS_INC="$(erl -noshell -eval 'io:format("~ts/erts-~ts/include", [code:root_dir(), erlang:system_info(version)]), halt().')"
+
+          # Native aarch64-apple-darwin (macOS 11.0+ baseline)
+          MACOSX_DEPLOYMENT_TARGET=11.0 make -B ERTS_INCLUDE_DIR="$ERTS_INC" \
+            CFLAGS="-arch arm64 -mmacosx-version-min=11.0 -Werror" \
+            LDFLAGS="-arch arm64 -mmacosx-version-min=11.0" \
+            PRIV_DIR=priv_arm64 all
+          file priv_arm64/silico_cpu_nif.so | grep -q "arm64"
+          otool -l priv_arm64/silico_cpu_nif.so | grep -q "minos 11.0"
+          COPYFILE_DISABLE=1 tar --no-xattrs -C priv_arm64 -czf dist/silico_cpu-nif-2.16-aarch64-apple-darwin.tar.gz silico_cpu_nif.so
+
+          # Cross-compiled x86_64-apple-darwin (macOS 11.0+ baseline)
+          MACOSX_DEPLOYMENT_TARGET=11.0 make -B ERTS_INCLUDE_DIR="$ERTS_INC" \
+            CFLAGS="-arch x86_64 -mmacosx-version-min=11.0 -Werror" \
+            LDFLAGS="-arch x86_64 -mmacosx-version-min=11.0" \
+            PRIV_DIR=priv_x86_64 all
+          file priv_x86_64/silico_cpu_nif.so | grep -q "x86_64"
+          otool -l priv_x86_64/silico_cpu_nif.so | grep -q "minos 11.0"
+          COPYFILE_DISABLE=1 tar --no-xattrs -C priv_x86_64 -czf dist/silico_cpu-nif-2.16-x86_64-apple-darwin.tar.gz silico_cpu_nif.so
+
+          # Test arm64 binary on OTP 25
+          mkdir -p priv ebin
+          cp priv_arm64/silico_cpu_nif.so priv/silico_cpu_nif.so
+          erlc -Werror -o ebin src/*.erl test/silico_cpu_tests.erl
+          erl -noshell -pa ebin -eval '
+            true = silico_cpu:nif_loaded(),
+            ok = eunit:test(silico_cpu_tests),
+            halt(0).
+          '
+
+      - name: Set up OTP 28 for forward-compatibility check
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+
+      - name: Load-test NIF 2.16 arm64 binary on OTP 28
+        run: |
+          rm -rf ebin
+          mkdir -p ebin
+          erlc -Werror -o ebin src/*.erl test/silico_cpu_tests.erl
+          erl -noshell -pa ebin -eval '
+            true = silico_cpu:nif_loaded(),
+            ok = eunit:test(silico_cpu_tests),
+            halt(0).
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nif-macos
+          path: dist/silico_cpu-nif-2.16-*-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Create GitHub Release
+    needs: [verify, build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums.sha256 and release notes
+        run: |
+          cd release-assets
+          ls -la
+          LC_ALL=C sha256sum silico_cpu-nif-*.tar.gz > checksums.sha256
+          cat checksums.sha256
+          cd ..
+
+          VERSION="${{ needs.verify.outputs.version }}"
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release v$VERSION" > release-notes.md
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/silico_cpu-nif-*.tar.gz release-assets/checksums.sha256 --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/silico_cpu-nif-*.tar.gz \
+              release-assets/checksums.sha256 \
+              --title "$TAG" \
+              --notes-file release-notes.md
+          fi

@@ -1090,7 +1090,13 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     snprintf(abi_buf, sizeof(abi_buf), "gnu%s", gnu_get_libc_version());
     map_put(env, &root, "libc_abi", make_bin(env, abi_buf));
 #else
-    map_put(env, &root, "libc_abi", make_bin(env, "unknown"));
+    char *maps = read_file_alloc("/proc/self/maps", 262144);
+    if (maps) {
+        if (strstr(maps, "ld-musl") || strstr(maps, "libc.musl")) {
+            map_put(env, &root, "libc_abi", make_bin(env, "musl"));
+        }
+        free(maps);
+    }
 #endif
 
     long ps = sysconf(_SC_PAGESIZE);

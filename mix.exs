@@ -43,8 +43,10 @@ defmodule SilicoCpu.MixProject do
       files: ~w(
         c_src
         lib
+        scripts
         src
         Makefile
+        checksums.sha256
         mix.exs
         rebar.config
         gleam.toml
@@ -69,7 +71,12 @@ defmodule Mix.Tasks.Compile.SilicoCpuNif do
   @moduledoc false
   use Mix.Task.Compiler
 
-  @sources ["c_src/silico_cpu_nif.c", "Makefile"]
+  @sources [
+    "c_src/silico_cpu_nif.c",
+    "Makefile",
+    "scripts/fetch_nif.erl",
+    "checksums.sha256"
+  ]
 
   @impl true
   def run(_args) do
@@ -191,28 +198,68 @@ defmodule Mix.Tasks.Compile.SilicoCpuNif do
 
   defp build_nif do
     erts_inc = erts_include_dir()
+    fingerprint = build_fingerprint(erts_inc)
 
+    if up_to_date?(fingerprint) do
+      {:noop, []}
+    else
+      dir = ensure_isolated_priv_dir()
+
+      case try_fetch_prebuilt(dir) do
+        :ok ->
+          write_stamp(fingerprint)
+          {:ok, []}
+
+        :fallback ->
+          compile_from_source(dir, erts_inc, fingerprint)
+      end
+    end
+  end
+
+  defp try_fetch_prebuilt(dir) do
+    script = Path.expand("scripts/fetch_nif.erl")
+    escript = find_escript()
+
+    if is_binary(escript) and File.regular?(script) do
+      case System.cmd(escript, [script, dir], stderr_to_stdout: true) do
+        {out, 0} ->
+          trimmed = String.trim(out)
+          if trimmed != "", do: Mix.shell().info(trimmed)
+          :ok
+
+        {_out, _status} ->
+          :fallback
+      end
+    else
+      :fallback
+    end
+  end
+
+  defp find_escript do
+    otp_escript = Path.join([to_string(:code.root_dir()), "bin", "escript"])
+
+    if File.regular?(otp_escript) do
+      otp_escript
+    else
+      System.find_executable("escript")
+    end
+  end
+
+  defp compile_from_source(dir, erts_inc, fingerprint) do
     case find_toolchain() do
       {:ok, make_path, cc_override} ->
-        fingerprint = build_fingerprint(erts_inc, cc_override)
+        env = [{"ERTS_INCLUDE_DIR", erts_inc}] ++ cc_override
 
-        if up_to_date?(fingerprint) do
-          {:noop, []}
-        else
-          dir = ensure_isolated_priv_dir()
-          env = [{"ERTS_INCLUDE_DIR", erts_inc}] ++ cc_override
+        case System.cmd(make_path, ["-B", "PRIV_DIR=#{dir}", "all"],
+               env: env,
+               stderr_to_stdout: true
+             ) do
+          {_out, 0} ->
+            write_stamp(fingerprint)
+            {:ok, []}
 
-          case System.cmd(make_path, ["-B", "PRIV_DIR=#{dir}", "all"],
-                 env: env,
-                 stderr_to_stdout: true
-               ) do
-            {_out, 0} ->
-              write_stamp(fingerprint)
-              {:ok, []}
-
-            {out, status} ->
-              handle_build_failure("Failed to compile silico_cpu C NIF (exit #{status}).\n#{out}")
-          end
+          {out, status} ->
+            handle_build_failure("Failed to compile silico_cpu C NIF (exit #{status}).\n#{out}")
         end
 
       {:error, reason} ->
@@ -291,23 +338,20 @@ defmodule Mix.Tasks.Compile.SilicoCpuNif do
     Path.join(Mix.Project.manifest_path(), "silico_cpu_nif.stamp")
   end
 
-  defp build_fingerprint(erts_inc, cc_override) do
-    effective_cc =
-      case cc_override do
-        [{"CC", path}] -> path
-        _ -> System.get_env("CC") || ""
-      end
-
+  defp build_fingerprint(erts_inc) do
     Enum.join(
       [
         erts_inc,
-        effective_cc,
+        System.get_env("CC") || "",
         System.get_env("CFLAGS") || "",
         System.get_env("LDFLAGS") || "",
         System.get_env("LDLIBS") || "",
         System.get_env("CROSSCOMPILE") || "",
         System.get_env("MIX_TARGET") || "",
-        System.get_env("REBAR_TARGET") || ""
+        System.get_env("REBAR_TARGET") || "",
+        System.get_env("SILICO_CPU_BUILD_FROM_SOURCE") || "",
+        System.get_env("SILICO_CPU_PREBUILT_BASE_URL") || "",
+        System.get_env("SILICO_CPU_PREBUILT_CACHE_DIR") || ""
       ],
       "\n"
     )
@@ -325,6 +369,7 @@ defmodule Mix.Tasks.Compile.SilicoCpuNif do
       Enum.all?(@sources, fn src ->
         case File.stat(src, time: :posix) do
           {:ok, %{mtime: src_mtime}} -> nif_mtime >= src_mtime
+          {:error, :enoent} -> src == "checksums.sha256"
           _ -> false
         end
       end)
