@@ -38,7 +38,7 @@ jobs:
             otp: "28"
             elixir: "1.18"
             gleam: "latest"
-          - os: macos-15
+          - os: macos-latest
             otp: "28"
             elixir: "1.18"
             gleam: "latest"
