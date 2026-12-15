@@ -1,0 +1,10 @@
+name = "silico_cpu"
+version = "0.1.0"
+target = "erlang"
+description = "Read-only CPU topology, heterogeneous core and cluster detection, ISA features, and affinity introspection for Erlang, Elixir, and Gleam."
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "haruno-haru", repo = "silico_cpu" }
+
+[dependencies]
+
+[dev-dependencies]

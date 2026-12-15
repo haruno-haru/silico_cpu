@@ -1,0 +1,1365 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <erl_nif.h>
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <AvailabilityMacros.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
+
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/auxv.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+#endif
+
+/* ---------------- Term Helpers ---------------- */
+
+static ERL_NIF_TERM make_bin_len(ErlNifEnv *env, const char *s, size_t len) {
+    ERL_NIF_TERM term;
+    unsigned char *dst = enif_make_new_binary(env, len, &term);
+    if (dst && len > 0) {
+        memcpy(dst, s, len);
+    }
+    return term;
+}
+
+static ERL_NIF_TERM make_bin(ErlNifEnv *env, const char *s) {
+    return make_bin_len(env, s, strlen(s));
+}
+
+static void map_put(ErlNifEnv *env, ERL_NIF_TERM *map, const char *key, ERL_NIF_TERM val) {
+    ERL_NIF_TERM k = enif_make_atom(env, key);
+    ERL_NIF_TERM next;
+    if (enif_make_map_put(env, *map, k, val, &next)) {
+        *map = next;
+    }
+}
+
+static ERL_NIF_TERM make_host_endian(ErlNifEnv *env) {
+    const uint16_t probe = 0x0102u;
+    const unsigned char *b = (const unsigned char *)&probe;
+    return enif_make_atom(env, (b[0] == 0x02u) ? "little" : "big");
+}
+
+static ERL_NIF_TERM make_host_arch(ErlNifEnv *env) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return enif_make_atom(env, "aarch64");
+#elif defined(__x86_64__) || defined(_M_X64)
+    return enif_make_atom(env, "x86_64");
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return enif_make_atom(env, "riscv64");
+#elif defined(__riscv) && (__riscv_xlen == 32)
+    return enif_make_atom(env, "riscv32");
+#elif defined(__arm__)
+    return enif_make_atom(env, "arm");
+#elif defined(__i386__)
+    return enif_make_atom(env, "x86");
+#else
+    return enif_make_atom(env, "unknown");
+#endif
+}
+
+static ERL_NIF_TERM make_host_os(ErlNifEnv *env) {
+#if defined(__APPLE__)
+    return enif_make_atom(env, "macos");
+#elif defined(__linux__)
+    return enif_make_atom(env, "linux");
+#elif defined(__FreeBSD__)
+    return enif_make_atom(env, "freebsd");
+#else
+    return enif_make_atom(env, "unknown");
+#endif
+}
+
+/* ---------------- x86_64 CPUID + XGETBV ---------------- */
+
+#if defined(__x86_64__) || defined(_M_X64)
+static uint64_t read_xcr0(void) {
+    uint32_t eax = 0, edx = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return ((uint64_t)edx << 32) | (uint64_t)eax;
+}
+
+static void probe_x86_cpuid(
+    ErlNifEnv *env,
+    int force_os_avx512,
+    ERL_NIF_TERM *out_vendor,
+    ERL_NIF_TERM *out_brand,
+    ERL_NIF_TERM *out_features,
+    uint64_t *out_vlen_bits
+) {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    unsigned int max_leaf = __get_cpuid_max(0, NULL);
+    unsigned int max_ext = __get_cpuid_max(0x80000000u, NULL);
+
+    if (__get_cpuid(0, &eax, &ebx, &ecx, &edx)) {
+        char vendor[13];
+        memcpy(vendor + 0, &ebx, 4);
+        memcpy(vendor + 4, &edx, 4);
+        memcpy(vendor + 8, &ecx, 4);
+        vendor[12] = '\0';
+        *out_vendor = make_bin(env, vendor);
+    }
+
+    if (max_ext >= 0x80000004u) {
+        char brand[49];
+        memset(brand, 0, sizeof(brand));
+        for (unsigned int i = 0; i < 3; i++) {
+            __cpuid(0x80000002u + i, eax, ebx, ecx, edx);
+            memcpy(brand + i * 16 + 0, &eax, 4);
+            memcpy(brand + i * 16 + 4, &ebx, 4);
+            memcpy(brand + i * 16 + 8, &ecx, 4);
+            memcpy(brand + i * 16 + 12, &edx, 4);
+        }
+        char *p = brand;
+        while (*p == ' ') p++;
+        size_t blen = strlen(p);
+        while (blen > 0 && p[blen - 1] == ' ') blen--;
+        if (blen > 0) {
+            *out_brand = make_bin_len(env, p, blen);
+        }
+    }
+
+    ERL_NIF_TERM feats = enif_make_list(env, 0);
+    uint64_t vlen = 128;
+
+    int os_avx = 0;
+    int os_avx512 = 0;
+    int os_amx = 0;
+
+    if (max_leaf >= 1) {
+        __cpuid(1, eax, ebx, ecx, edx);
+        if (edx & (1u << 25)) feats = enif_make_list_cell(env, make_bin(env, "sse"), feats);
+        if (edx & (1u << 26)) feats = enif_make_list_cell(env, make_bin(env, "sse2"), feats);
+        if (ecx & (1u << 0))  feats = enif_make_list_cell(env, make_bin(env, "sse3"), feats);
+        if (ecx & (1u << 1))  feats = enif_make_list_cell(env, make_bin(env, "pclmulqdq"), feats);
+        if (ecx & (1u << 9))  feats = enif_make_list_cell(env, make_bin(env, "ssse3"), feats);
+        if (ecx & (1u << 13)) feats = enif_make_list_cell(env, make_bin(env, "cx16"), feats);
+        if (ecx & (1u << 19)) feats = enif_make_list_cell(env, make_bin(env, "sse4_1"), feats);
+        if (ecx & (1u << 20)) feats = enif_make_list_cell(env, make_bin(env, "sse4_2"), feats);
+        if (ecx & (1u << 22)) feats = enif_make_list_cell(env, make_bin(env, "movbe"), feats);
+        if (ecx & (1u << 23)) feats = enif_make_list_cell(env, make_bin(env, "popcnt"), feats);
+        if (ecx & (1u << 25)) feats = enif_make_list_cell(env, make_bin(env, "aes"), feats);
+        if (ecx & (1u << 26)) feats = enif_make_list_cell(env, make_bin(env, "xsave"), feats);
+        if (ecx & (1u << 30)) feats = enif_make_list_cell(env, make_bin(env, "rdrand"), feats);
+
+        int osxsave = (ecx & (1u << 27)) != 0;
+        if (osxsave) {
+            uint64_t xcr0 = read_xcr0();
+            os_avx = ((xcr0 & 0x6u) == 0x6u);
+            os_avx512 = (os_avx && ((xcr0 & 0xe0u) == 0xe0u)) || (force_os_avx512 != 0);
+            /* Note: on Linux, XCR0[18:17] indicates OS XSTATE support for AMX;
+               using AMX tiles in a process also requires arch_prctl(ARCH_REQ_XCOMP_PERM). */
+            os_amx = ((xcr0 & ((1ULL << 17) | (1ULL << 18))) == ((1ULL << 17) | (1ULL << 18)));
+        } else if (force_os_avx512 != 0) {
+            os_avx512 = 1;
+        }
+
+        if (os_avx && (ecx & (1u << 28))) {
+            feats = enif_make_list_cell(env, make_bin(env, "avx"), feats);
+            if (vlen < 256) vlen = 256;
+        }
+        if (os_avx && (ecx & (1u << 12))) feats = enif_make_list_cell(env, make_bin(env, "fma"), feats);
+        if (os_avx && (ecx & (1u << 29))) feats = enif_make_list_cell(env, make_bin(env, "f16c"), feats);
+    }
+
+    if (max_leaf >= 7) {
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        unsigned int max_sub = eax;
+        if (ebx & (1u << 3))  feats = enif_make_list_cell(env, make_bin(env, "bmi1"), feats);
+        if (ebx & (1u << 8))  feats = enif_make_list_cell(env, make_bin(env, "bmi2"), feats);
+        if (ebx & (1u << 18)) feats = enif_make_list_cell(env, make_bin(env, "rdseed"), feats);
+        if (ebx & (1u << 19)) feats = enif_make_list_cell(env, make_bin(env, "adx"), feats);
+        if (ebx & (1u << 29)) feats = enif_make_list_cell(env, make_bin(env, "sha"), feats);
+        if (os_avx && (ebx & (1u << 5))) {
+            feats = enif_make_list_cell(env, make_bin(env, "avx2"), feats);
+            if (vlen < 256) vlen = 256;
+        }
+        if (os_avx512 && (ebx & (1u << 16))) {
+            feats = enif_make_list_cell(env, make_bin(env, "avx512f"), feats);
+            if (vlen < 512) vlen = 512;
+        }
+        if (os_avx512 && (ebx & (1u << 17))) feats = enif_make_list_cell(env, make_bin(env, "avx512dq"), feats);
+        if (os_avx512 && (ebx & (1u << 28))) feats = enif_make_list_cell(env, make_bin(env, "avx512cd"), feats);
+        if (os_avx512 && (ebx & (1u << 30))) feats = enif_make_list_cell(env, make_bin(env, "avx512bw"), feats);
+        if (os_avx512 && (ebx & (1u << 31))) feats = enif_make_list_cell(env, make_bin(env, "avx512vl"), feats);
+        if (os_avx512 && (ecx & (1u << 11))) feats = enif_make_list_cell(env, make_bin(env, "avx512_vnni"), feats);
+        if (os_avx512 && (edx & (1u << 23))) feats = enif_make_list_cell(env, make_bin(env, "avx512_fp16"), feats);
+        if (os_amx && (edx & (1u << 24)))    feats = enif_make_list_cell(env, make_bin(env, "amx_tile"), feats);
+        if (os_amx && (edx & (1u << 22)))    feats = enif_make_list_cell(env, make_bin(env, "amx_bf16"), feats);
+        if (os_amx && (edx & (1u << 25)))    feats = enif_make_list_cell(env, make_bin(env, "amx_int8"), feats);
+
+        if (max_sub >= 1) {
+            __cpuid_count(7, 1, eax, ebx, ecx, edx);
+            if (os_avx && (eax & (1u << 4)))     feats = enif_make_list_cell(env, make_bin(env, "avx_vnni"), feats);
+            if (os_avx512 && (eax & (1u << 5)))  feats = enif_make_list_cell(env, make_bin(env, "avx512_bf16"), feats);
+            if (os_avx && (edx & (1u << 19)))    feats = enif_make_list_cell(env, make_bin(env, "avx10"), feats);
+        }
+    }
+
+    if (max_ext >= 0x80000001u) {
+        __cpuid(0x80000001u, eax, ebx, ecx, edx);
+        if (ecx & (1u << 0)) feats = enif_make_list_cell(env, make_bin(env, "lahf_lm"), feats);
+        if (ecx & (1u << 5)) feats = enif_make_list_cell(env, make_bin(env, "lzcnt"), feats);
+    }
+
+    *out_features = feats;
+    *out_vlen_bits = vlen;
+}
+#endif
+
+/* ---------------- macOS Probe (sysctlbyname + IOKit) ---------------- */
+
+#if defined(__APPLE__)
+
+static int sysctl_u64(const char *name, uint64_t *out) {
+    unsigned char buf[8];
+    size_t len = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    if (sysctlbyname(name, buf, &len, NULL, 0) != 0) {
+        return 0;
+    }
+    if (len == sizeof(uint64_t)) {
+        uint64_t v = 0;
+        memcpy(&v, buf, sizeof(v));
+        *out = v;
+        return 1;
+    }
+    if (len == sizeof(uint32_t)) {
+        uint32_t v = 0;
+        memcpy(&v, buf, sizeof(v));
+        *out = (uint64_t)v;
+        return 1;
+    }
+    return 0;
+}
+
+static int sysctl_str(const char *name, char *buf, size_t cap) {
+    size_t len = cap > 0 ? cap - 1 : 0;
+    if (len == 0) return 0;
+    if (sysctlbyname(name, buf, &len, NULL, 0) != 0) {
+        return 0;
+    }
+    if (len >= cap) len = cap - 1;
+    buf[len] = '\0';
+    while (len > 0 && buf[len - 1] == '\0') len--;
+    return len > 0;
+}
+
+static int cf_to_u64(CFTypeRef ref, uint64_t *out) {
+    if (!ref) return 0;
+    CFTypeID tid = CFGetTypeID(ref);
+    if (tid == CFNumberGetTypeID()) {
+        int64_t val = 0;
+        if (CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &val) && val >= 0) {
+            *out = (uint64_t)val;
+            return 1;
+        }
+        return 0;
+    }
+    if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+        if (!p) return 0;
+        if (len == 4) {
+            uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            *out = (uint64_t)v;
+            return 1;
+        }
+        if (len == 8) {
+            uint64_t v = 0;
+            for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
+            *out = v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cf_to_str(CFTypeRef ref, char *buf, size_t cap) {
+    if (!ref || cap == 0) return 0;
+    CFTypeID tid = CFGetTypeID(ref);
+    if (tid == CFStringGetTypeID()) {
+        if (CFStringGetCString((CFStringRef)ref, buf, (CFIndex)cap, kCFStringEncodingUTF8)) {
+            return strlen(buf) > 0;
+        }
+        return 0;
+    }
+    if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+        if (!p || len <= 0) return 0;
+        size_t n = (size_t)len;
+        if (n >= cap) n = cap - 1;
+        memcpy(buf, p, n);
+        buf[n] = '\0';
+        while (n > 0 && buf[n - 1] == '\0') n--;
+        return n > 0;
+    }
+    return 0;
+}
+
+static int is_cpu_node_name(const char *name) {
+    if (strncmp(name, "cpu", 3) != 0) return 0;
+    if (!isdigit((unsigned char)name[3])) return 0;
+    for (const char *p = name + 3; *p != '\0'; p++) {
+        if (!isdigit((unsigned char)*p)) return 0;
+    }
+    return 1;
+}
+
+static ERL_NIF_TERM probe_macos_iokit_cpus(ErlNifEnv *env) {
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    CFMutableDictionaryRef matching = IOServiceMatching("IOPlatformDevice");
+    if (!matching) return list;
+
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iter) != KERN_SUCCESS) {
+        return list;
+    }
+
+    io_object_t entry;
+    while ((entry = IOIteratorNext(iter)) != 0) {
+        CFTypeRef name_ref = IORegistryEntryCreateCFProperty(entry, CFSTR("name"), kCFAllocatorDefault, 0);
+        char name_buf[64];
+        int match = (name_ref && cf_to_str(name_ref, name_buf, sizeof(name_buf)) && is_cpu_node_name(name_buf));
+        if (name_ref) CFRelease(name_ref);
+
+        if (match) {
+            ERL_NIF_TERM cpu_map = enif_make_new_map(env);
+            uint64_t val = 0;
+
+            CFTypeRef lid_ref = IORegistryEntryCreateCFProperty(entry, CFSTR("logical-cpu-id"), kCFAllocatorDefault, 0);
+            int has_lid = (lid_ref && cf_to_u64(lid_ref, &val));
+            if (lid_ref) CFRelease(lid_ref);
+
+            if (!has_lid) {
+                CFTypeRef cid_ref = IORegistryEntryCreateCFProperty(entry, CFSTR("cpu-id"), kCFAllocatorDefault, 0);
+                has_lid = (cid_ref && cf_to_u64(cid_ref, &val));
+                if (cid_ref) CFRelease(cid_ref);
+            }
+            if (!has_lid) {
+                val = (uint64_t)strtoull(name_buf + 3, NULL, 10);
+            }
+            map_put(env, &cpu_map, "id", enif_make_uint64(env, val));
+            map_put(env, &cpu_map, "online", enif_make_atom(env, "true"));
+            map_put(env, &cpu_map, "schedulable", enif_make_atom(env, "true"));
+
+            CFTypeRef cl_ref = IORegistryEntryCreateCFProperty(entry, CFSTR("cluster-id"), kCFAllocatorDefault, 0);
+            if (cl_ref && cf_to_u64(cl_ref, &val)) {
+                map_put(env, &cpu_map, "cluster_id", enif_make_uint64(env, val));
+            }
+            if (cl_ref) CFRelease(cl_ref);
+
+            CFTypeRef ct_ref = IORegistryEntryCreateCFProperty(entry, CFSTR("cluster-type"), kCFAllocatorDefault, 0);
+            char ct_buf[32];
+            if (ct_ref && cf_to_str(ct_ref, ct_buf, sizeof(ct_buf))) {
+                map_put(env, &cpu_map, "cluster_type", make_bin(env, ct_buf));
+            }
+            if (ct_ref) CFRelease(ct_ref);
+
+            CFTypeRef die_ref = IORegistryEntryCreateCFProperty(entry, CFSTR("die-id"), kCFAllocatorDefault, 0);
+            if (die_ref && cf_to_u64(die_ref, &val)) {
+                map_put(env, &cpu_map, "die_id", enif_make_uint64(env, val));
+            }
+            if (die_ref) CFRelease(die_ref);
+
+            list = enif_make_list_cell(env, cpu_map, list);
+        }
+
+        IOObjectRelease(entry);
+    }
+
+    IOObjectRelease(iter);
+    return list;
+}
+
+static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
+    ERL_NIF_TERM root = enif_make_new_map(env);
+    map_put(env, &root, "os", make_host_os(env));
+    map_put(env, &root, "arch", make_host_arch(env));
+    map_put(env, &root, "endian", make_host_endian(env));
+    map_put(env, &root, "ptr_bits", enif_make_uint64(env, (uint64_t)(sizeof(void *) * 8)));
+
+    char buf[256];
+    uint64_t v = 0;
+
+    if (sysctl_str("machdep.cpu.brand_string", buf, sizeof(buf))) {
+        map_put(env, &root, "brand", make_bin(env, buf));
+    }
+    if (sysctl_str("machdep.cpu.vendor", buf, sizeof(buf))) {
+        map_put(env, &root, "vendor", make_bin(env, buf));
+    }
+
+    if (sysctl_u64("hw.logicalcpu", &v)) map_put(env, &root, "logical_cpus", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.physicalcpu", &v)) map_put(env, &root, "physical_cores", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.packages", &v)) map_put(env, &root, "packages", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.pagesize", &v)) map_put(env, &root, "page_size", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.cachelinesize", &v)) map_put(env, &root, "cache_line_size", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.l1icachesize", &v)) map_put(env, &root, "l1i_bytes", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.l1dcachesize", &v)) map_put(env, &root, "l1d_bytes", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.l2cachesize", &v)) map_put(env, &root, "l2_bytes", enif_make_uint64(env, v));
+    if (sysctl_u64("hw.l3cachesize", &v)) map_put(env, &root, "l3_bytes", enif_make_uint64(env, v));
+
+    /* Perflevels via sysctlbyname("hw.perflevel<i>.*") */
+    uint64_t nperf = 0;
+    ERL_NIF_TERM perf_list = enif_make_list(env, 0);
+    if (sysctl_u64("hw.nperflevels", &nperf) && nperf > 0 && nperf <= 16) {
+        for (uint64_t i = nperf; i > 0; i--) {
+            uint64_t idx = i - 1;
+            ERL_NIF_TERM pm = enif_make_new_map(env);
+            char key[96];
+            map_put(env, &pm, "index", enif_make_uint64(env, idx));
+
+            snprintf(key, sizeof(key), "hw.perflevel%llu.name", (unsigned long long)idx);
+            if (sysctl_str(key, buf, sizeof(buf))) {
+                map_put(env, &pm, "name", make_bin(env, buf));
+            }
+            snprintf(key, sizeof(key), "hw.perflevel%llu.physicalcpu", (unsigned long long)idx);
+            if (sysctl_u64(key, &v)) map_put(env, &pm, "physical_cores", enif_make_uint64(env, v));
+            snprintf(key, sizeof(key), "hw.perflevel%llu.logicalcpu", (unsigned long long)idx);
+            if (sysctl_u64(key, &v)) map_put(env, &pm, "logical_cpus", enif_make_uint64(env, v));
+            snprintf(key, sizeof(key), "hw.perflevel%llu.l1icachesize", (unsigned long long)idx);
+            if (sysctl_u64(key, &v)) map_put(env, &pm, "l1i_bytes", enif_make_uint64(env, v));
+            snprintf(key, sizeof(key), "hw.perflevel%llu.l1dcachesize", (unsigned long long)idx);
+            if (sysctl_u64(key, &v)) map_put(env, &pm, "l1d_bytes", enif_make_uint64(env, v));
+            snprintf(key, sizeof(key), "hw.perflevel%llu.l2cachesize", (unsigned long long)idx);
+            if (sysctl_u64(key, &v)) map_put(env, &pm, "l2_bytes", enif_make_uint64(env, v));
+            snprintf(key, sizeof(key), "hw.perflevel%llu.cpusperl2", (unsigned long long)idx);
+            if (sysctl_u64(key, &v)) map_put(env, &pm, "cpus_per_l2", enif_make_uint64(env, v));
+
+            perf_list = enif_make_list_cell(env, pm, perf_list);
+        }
+    }
+    map_put(env, &root, "darwin_perf_levels", perf_list);
+    map_put(env, &root, "darwin_iokit_cpus", probe_macos_iokit_cpus(env));
+
+    /* ISA feature flags */
+#if defined(__aarch64__)
+    static const struct {
+        const char *oid;
+        const char *feat;
+    } arm_oids[] = {
+        {"hw.optional.neon", "neon"},
+        {"hw.optional.arm.FEAT_FP16", "fp16"},
+        {"hw.optional.neon_fp16", "fp16"},
+        {"hw.optional.arm.FEAT_DotProd", "dotprod"},
+        {"hw.optional.arm.FEAT_LSE", "lse"},
+        {"hw.optional.arm.FEAT_LSE2", "lse2"},
+        {"hw.optional.arm.FEAT_BF16", "bf16"},
+        {"hw.optional.arm.FEAT_EBF16", "ebf16"},
+        {"hw.optional.arm.FEAT_I8MM", "i8mm"},
+        {"hw.optional.arm.FEAT_FHM", "fhm"},
+        {"hw.optional.arm.FEAT_FCMA", "fcma"},
+        {"hw.optional.arm.FEAT_JSCVT", "jscvt"},
+        {"hw.optional.arm.FEAT_LRCPC", "rcpc"},
+        {"hw.optional.arm.FEAT_LRCPC2", "rcpc2"},
+        {"hw.optional.arm.FEAT_CRC32", "crc32"},
+        {"hw.optional.armv8_crc32", "crc32"},
+        {"hw.optional.arm.FEAT_AES", "aes"},
+        {"hw.optional.arm.FEAT_PMULL", "pmull"},
+        {"hw.optional.arm.FEAT_SHA1", "sha1"},
+        {"hw.optional.arm.FEAT_SHA256", "sha2"},
+        {"hw.optional.arm.FEAT_SHA3", "sha3"},
+        {"hw.optional.arm.FEAT_SHA512", "sha512"},
+        {"hw.optional.arm.FEAT_BTI", "bti"},
+        {"hw.optional.arm.FEAT_PAuth", "paca"},
+        {"hw.optional.arm.FEAT_MTE", "mte"},
+        {"hw.optional.arm.FEAT_MTE2", "mte2"},
+        {"hw.optional.arm.FEAT_SVE", "sve"},
+        {"hw.optional.arm.FEAT_SVE2", "sve2"},
+        {"hw.optional.arm.FEAT_SME", "sme"},
+        {"hw.optional.arm.FEAT_SME2", "sme2"},
+        {"hw.optional.arm.FEAT_SME2p1", "sme2p1"},
+        {"hw.optional.arm.FEAT_SME_F64F64", "sme_f64f64"},
+        {"hw.optional.arm.FEAT_SME_I16I64", "sme_i16i64"},
+        {"hw.optional.arm.FEAT_SME_F16F16", "sme_f16f16"},
+        {"hw.optional.arm.FEAT_SME_B16B16", "sme_b16b16"},
+        {"hw.optional.arm.FEAT_F32MM", "f32mm"},
+        {"hw.optional.arm.FEAT_F64MM", "f64mm"},
+        {"hw.optional.arm.FEAT_DIT", "dit"},
+        {"hw.optional.arm.FEAT_SB", "sb"},
+        {"hw.optional.arm.FEAT_SSBS", "ssbs"},
+        {"hw.optional.arm.FEAT_FlagM", "flagm"},
+        {"hw.optional.arm.FEAT_FlagM2", "flagm2"},
+        {"hw.optional.arm.FEAT_FRINTTS", "frintts"}
+    };
+
+    ERL_NIF_TERM feats = enif_make_list(env, 0);
+    for (size_t i = 0; i < sizeof(arm_oids) / sizeof(arm_oids[0]); i++) {
+        if (sysctl_u64(arm_oids[i].oid, &v) && v != 0) {
+            feats = enif_make_list_cell(env, make_bin(env, arm_oids[i].feat), feats);
+        }
+    }
+    map_put(env, &root, "isa_features", feats);
+
+    ERL_NIF_TERM vext = enif_make_list(env, 0);
+    if (sysctl_u64("hw.optional.amx_version", &v) && v > 0) {
+        char amx_str[32];
+        snprintf(amx_str, sizeof(amx_str), "apple.amx_v%llu", (unsigned long long)v);
+        vext = enif_make_list_cell(env, make_bin(env, amx_str), vext);
+    }
+    map_put(env, &root, "vendor_extensions", vext);
+
+    /* NEON 128-bit vector width; separate SME streaming vector length */
+    map_put(env, &root, "vlen_bits", enif_make_uint64(env, 128));
+    if (sysctl_u64("hw.optional.arm.sme_max_svl_b", &v) && v > 0) {
+        map_put(env, &root, "sme_svl_bits", enif_make_uint64(env, v * 8));
+    }
+#elif defined(__x86_64__)
+    ERL_NIF_TERM x_vendor = enif_make_atom(env, "undefined");
+    ERL_NIF_TERM x_brand = enif_make_atom(env, "undefined");
+    ERL_NIF_TERM x_feats = enif_make_list(env, 0);
+    uint64_t x_vlen = 128;
+    /* XNU enables AVX-512 XCR0 state lazily on first instruction; query hw.optional.avx512f
+       and treat AVX-512 as OS-enabled when true so all CPUID AVX-512 leaves are preserved. */
+    int darwin_avx512 = (sysctl_u64("hw.optional.avx512f", &v) && v != 0) ? 1 : 0;
+    probe_x86_cpuid(env, darwin_avx512, &x_vendor, &x_brand, &x_feats, &x_vlen);
+    if (!enif_is_atom(env, x_vendor)) map_put(env, &root, "vendor", x_vendor);
+    if (!enif_is_atom(env, x_brand)) map_put(env, &root, "brand", x_brand);
+    map_put(env, &root, "isa_features", x_feats);
+    map_put(env, &root, "vendor_extensions", enif_make_list(env, 0));
+    map_put(env, &root, "vlen_bits", enif_make_uint64(env, x_vlen));
+#endif
+
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
+}
+
+#endif /* __APPLE__ */
+
+/* ---------------- Linux Probe (sysfs + affinity + auxv/CPUID + cgroup) ---------------- */
+
+#if defined(__linux__)
+
+static char *read_file_alloc(const char *path, size_t max_bytes) {
+    if (!path || max_bytes == 0) return NULL;
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+
+    size_t cap = 256;
+    if (cap > max_bytes + 1) cap = max_bytes + 1;
+    size_t len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+
+    for (;;) {
+        if (len + 1 >= cap) {
+            if (len >= max_bytes) break;
+            size_t ncap = cap * 2;
+            if (ncap > max_bytes + 1) ncap = max_bytes + 1;
+            char *nb = (char *)realloc(buf, ncap);
+            if (!nb) {
+                free(buf);
+                fclose(f);
+                return NULL;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        size_t want = (cap - 1) - len;
+        size_t r = fread(buf + len, 1, want, f);
+        len += r;
+        if (r == 0) break;
+    }
+    fclose(f);
+
+    buf[len] = '\0';
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                       buf[len - 1] == ' '  || buf[len - 1] == '\t')) {
+        buf[--len] = '\0';
+    }
+    if (len == 0) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static int read_file_str(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
+        buf[--n] = '\0';
+    }
+    return n > 0;
+}
+
+static uint32_t max_id_in_cpulist(const char *s) {
+    uint32_t max_id = 0;
+    if (!s) return 0;
+    const char *p = s;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '-') p++;
+        if (!isdigit((unsigned char)*p)) break;
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p) break;
+        if (v > 65535ul) v = 65535ul;
+        if ((uint32_t)v > max_id) max_id = (uint32_t)v;
+        p = end;
+    }
+    return max_id;
+}
+
+static int read_file_i64(const char *path, int64_t *out) {
+    char buf[64];
+    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(buf, &end, 0);
+    if (errno != 0 || end == buf) return 0;
+    *out = (int64_t)v;
+    return 1;
+}
+
+static int read_file_u64(const char *path, uint64_t *out) {
+    char buf[64];
+    if (!read_file_str(path, buf, sizeof(buf))) return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(buf, &end, 0);
+    if (errno != 0 || end == buf) return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static int cmp_u32(const void *a, const void *b) {
+    uint32_t ua = *(const uint32_t *)a;
+    uint32_t ub = *(const uint32_t *)b;
+    return (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+}
+
+static uint32_t *scan_cpu_ids(size_t *out_count, uint32_t *out_max_id) {
+    *out_count = 0;
+    *out_max_id = 0;
+    DIR *d = opendir("/sys/devices/system/cpu");
+    if (!d) return NULL;
+
+    size_t cap = 32;
+    size_t cnt = 0;
+    uint32_t *ids = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (!ids) {
+        closedir(d);
+        return NULL;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (strncmp(name, "cpu", 3) != 0 || !isdigit((unsigned char)name[3])) continue;
+        const char *p = name + 3;
+        int all_digits = 1;
+        while (*p) {
+            if (!isdigit((unsigned char)*p)) {
+                all_digits = 0;
+                break;
+            }
+            p++;
+        }
+        if (!all_digits) continue;
+        unsigned long id = strtoul(name + 3, NULL, 10);
+        if (id > 65535ul) continue;
+        if (cnt == cap) {
+            size_t ncap = cap * 2;
+            uint32_t *nids = (uint32_t *)realloc(ids, ncap * sizeof(uint32_t));
+            if (!nids) {
+                free(ids);
+                closedir(d);
+                return NULL;
+            }
+            ids = nids;
+            cap = ncap;
+        }
+        ids[cnt++] = (uint32_t)id;
+        if ((uint32_t)id > *out_max_id) *out_max_id = (uint32_t)id;
+    }
+    closedir(d);
+
+    if (cnt > 1) {
+        qsort(ids, cnt, sizeof(uint32_t), cmp_u32);
+    }
+    *out_count = cnt;
+    return ids;
+}
+
+static ERL_NIF_TERM parse_cpulist_to_erl(ErlNifEnv *env, const char *s) {
+    /* Parse Linux cpulist like "0-3,6,8-9" into an ascending list of integers. */
+    if (!s || *s == '\0') return enif_make_list(env, 0);
+    size_t cap = 32;
+    size_t cnt = 0;
+    uint32_t *vals = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (!vals) return enif_make_list(env, 0);
+
+    const char *p = s;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (!isdigit((unsigned char)*p)) break;
+        char *end = NULL;
+        unsigned long a = strtoul(p, &end, 10);
+        unsigned long b = a;
+        p = end;
+        if (*p == '-') {
+            p++;
+            if (isdigit((unsigned char)*p)) {
+                b = strtoul(p, &end, 10);
+                p = end;
+            }
+        }
+        if (b < a) b = a;
+        if (b > 65535ul) b = 65535ul;
+        for (unsigned long v = a; v <= b; v++) {
+            if (cnt == cap) {
+                size_t ncap = cap * 2;
+                uint32_t *nv = (uint32_t *)realloc(vals, ncap * sizeof(uint32_t));
+                if (!nv) {
+                    free(vals);
+                    return enif_make_list(env, 0);
+                }
+                vals = nv;
+                cap = ncap;
+            }
+            vals[cnt++] = (uint32_t)v;
+        }
+    }
+
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    for (size_t i = cnt; i > 0; i--) {
+        list = enif_make_list_cell(env, enif_make_uint(env, vals[i - 1]), list);
+    }
+    free(vals);
+    return list;
+}
+
+static ERL_NIF_TERM probe_linux_numa(ErlNifEnv *env) {
+    ERL_NIF_TERM nodes = enif_make_list(env, 0);
+    DIR *d = opendir("/sys/devices/system/node");
+    if (!d) return nodes;
+
+    size_t cap = 8, cnt = 0;
+    uint32_t *nids = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (!nids) {
+        closedir(d);
+        return nodes;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "node", 4) != 0 || !isdigit((unsigned char)ent->d_name[4])) continue;
+        const char *p = ent->d_name + 4;
+        int ok = 1;
+        while (*p) {
+            if (!isdigit((unsigned char)*p)) {
+                ok = 0;
+                break;
+            }
+            p++;
+        }
+        if (!ok) continue;
+        unsigned long id = strtoul(ent->d_name + 4, NULL, 10);
+        if (id > 1024ul) continue;
+        if (cnt == cap) {
+            size_t ncap = cap * 2;
+            uint32_t *tmp = (uint32_t *)realloc(nids, ncap * sizeof(uint32_t));
+            if (!tmp) {
+                free(nids);
+                closedir(d);
+                return nodes;
+            }
+            nids = tmp;
+            cap = ncap;
+        }
+        nids[cnt++] = (uint32_t)id;
+    }
+    closedir(d);
+    if (cnt > 1) qsort(nids, cnt, sizeof(uint32_t), cmp_u32);
+
+    for (size_t i = cnt; i > 0; i--) {
+        uint32_t nid = nids[i - 1];
+        char path[160];
+        ERL_NIF_TERM nm = enif_make_new_map(env);
+        map_put(env, &nm, "id", enif_make_uint(env, nid));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpulist", nid);
+        char *cpulist_str = read_file_alloc(path, 262144);
+        if (cpulist_str) {
+            map_put(env, &nm, "cpu_ids", parse_cpulist_to_erl(env, cpulist_str));
+            free(cpulist_str);
+        } else {
+            map_put(env, &nm, "cpu_ids", enif_make_list(env, 0));
+        }
+
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/distance", nid);
+        char *dist_str = read_file_alloc(path, 65536);
+        if (dist_str) {
+            ERL_NIF_TERM dists = enif_make_list(env, 0);
+            size_t dcap = 16;
+            size_t dcnt = 0;
+            uint32_t *dvals = (uint32_t *)malloc(dcap * sizeof(uint32_t));
+            if (dvals) {
+                const char *p = dist_str;
+                while (*p) {
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (!isdigit((unsigned char)*p)) break;
+                    char *end = NULL;
+                    unsigned long dv = strtoul(p, &end, 10);
+                    if (end == p) break;
+                    if (dcnt == dcap) {
+                        size_t ndcap = dcap * 2;
+                        uint32_t *tmp = (uint32_t *)realloc(dvals, ndcap * sizeof(uint32_t));
+                        if (!tmp) break;
+                        dvals = tmp;
+                        dcap = ndcap;
+                    }
+                    dvals[dcnt++] = (uint32_t)dv;
+                    p = end;
+                }
+                for (size_t j = dcnt; j > 0; j--) {
+                    dists = enif_make_list_cell(env, enif_make_uint(env, dvals[j - 1]), dists);
+                }
+                free(dvals);
+                map_put(env, &nm, "distances", dists);
+            }
+            free(dist_str);
+        }
+        nodes = enif_make_list_cell(env, nm, nodes);
+    }
+
+    free(nids);
+    return nodes;
+}
+
+static int parse_cgroup_rel_path(const char *cg_buf, int want_v2, char *out, size_t out_cap) {
+    if (!cg_buf || !out || out_cap == 0) return 0;
+    out[0] = '\0';
+    const char *line = cg_buf;
+    while (*line) {
+        const char *nl = strchr(line, '\n');
+        size_t line_len = nl ? (size_t)(nl - line) : strlen(line);
+        while (line_len > 0 && line[line_len - 1] == '\r') line_len--;
+
+        if (want_v2) {
+            if (line_len >= 3 && strncmp(line, "0::", 3) == 0) {
+                size_t plen = line_len - 3;
+                if (plen >= out_cap) plen = out_cap - 1;
+                memcpy(out, line + 3, plen);
+                out[plen] = '\0';
+                return 1;
+            }
+        } else {
+            /* cgroup v1 line: "<id>:<controllers>:<path>" */
+            const char *c1 = (const char *)memchr(line, ':', line_len);
+            if (c1) {
+                size_t rem = line_len - (size_t)(c1 + 1 - line);
+                const char *c2 = (const char *)memchr(c1 + 1, ':', rem);
+                if (c2) {
+                    size_t ctrl_len = (size_t)(c2 - (c1 + 1));
+                    const char *tok = c1 + 1;
+                    const char *ctrl_end = c2;
+                    int has_cpu = 0;
+                    while (tok < ctrl_end) {
+                        const char *comma = (const char *)memchr(tok, ',', (size_t)(ctrl_end - tok));
+                        size_t tlen = comma ? (size_t)(comma - tok) : (size_t)(ctrl_end - tok);
+                        if (tlen == 3 && memcmp(tok, "cpu", 3) == 0) {
+                            has_cpu = 1;
+                            break;
+                        }
+                        if (!comma) break;
+                        tok = comma + 1;
+                    }
+                    if (has_cpu && ctrl_len > 0) {
+                        size_t plen = line_len - (size_t)(c2 + 1 - line);
+                        if (plen >= out_cap) plen = out_cap - 1;
+                        memcpy(out, c2 + 1, plen);
+                        out[plen] = '\0';
+                        return 1;
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    return 0;
+}
+
+static void probe_linux_cgroup(ErlNifEnv *env, ERL_NIF_TERM *root) {
+    char *cg_buf = read_file_alloc("/proc/self/cgroup", 65536);
+    char cg_v2_rel[1024] = "";
+    char cg_v1_cpu_rel[1024] = "";
+    int has_v2 = 0;
+    int has_v1_cpu = 0;
+
+    if (cg_buf) {
+        has_v2 = parse_cgroup_rel_path(cg_buf, 1, cg_v2_rel, sizeof(cg_v2_rel));
+        has_v1_cpu = parse_cgroup_rel_path(cg_buf, 0, cg_v1_cpu_rel, sizeof(cg_v1_cpu_rel));
+        free(cg_buf);
+    }
+
+    int have_best = 0;
+    int64_t best_q = 0;
+    int64_t best_p = 1;
+
+    /* Walk cgroup v2 hierarchy from leaf up to /sys/fs/cgroup to find tightest cpu.max */
+    if (has_v2) {
+        char cur[1024];
+        snprintf(cur, sizeof(cur), "%s", cg_v2_rel);
+        for (int depth = 0; depth < 64; depth++) {
+            char path[1280];
+            char buf[128];
+            if (cur[0] == '\0' || strcmp(cur, "/") == 0) {
+                snprintf(path, sizeof(path), "/sys/fs/cgroup/cpu.max");
+            } else {
+                snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpu.max", cur);
+            }
+            if (read_file_str(path, buf, sizeof(buf)) && strncmp(buf, "max", 3) != 0) {
+                long long q = 0, p = 0;
+                if (sscanf(buf, "%lld %lld", &q, &p) == 2 && q > 0 && p > 0) {
+                    if (!have_best || ((double)q / (double)p) < ((double)best_q / (double)best_p)) {
+                        best_q = (int64_t)q;
+                        best_p = (int64_t)p;
+                        have_best = 1;
+                    }
+                }
+            }
+            if (cur[0] == '\0' || strcmp(cur, "/") == 0) break;
+            char *slash = strrchr(cur, '/');
+            if (!slash || slash == cur) {
+                cur[0] = '\0';
+            } else {
+                *slash = '\0';
+            }
+        }
+    }
+
+    /* Fallback to cgroup v1 walking leaf up to /sys/fs/cgroup/cpu */
+    if (!have_best) {
+        char cur[1024];
+        if (has_v1_cpu) {
+            snprintf(cur, sizeof(cur), "%s", cg_v1_cpu_rel);
+        } else {
+            cur[0] = '\0';
+        }
+        for (int depth = 0; depth < 64; depth++) {
+            char qpath[1280], ppath[1280];
+            if (cur[0] == '\0' || strcmp(cur, "/") == 0) {
+                snprintf(qpath, sizeof(qpath), "/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+                snprintf(ppath, sizeof(ppath), "/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+            } else {
+                snprintf(qpath, sizeof(qpath), "/sys/fs/cgroup/cpu%s/cpu.cfs_quota_us", cur);
+                snprintf(ppath, sizeof(ppath), "/sys/fs/cgroup/cpu%s/cpu.cfs_period_us", cur);
+            }
+            int64_t q = 0, p = 0;
+            if (read_file_i64(qpath, &q) && read_file_i64(ppath, &p) && q > 0 && p > 0) {
+                if (!have_best || ((double)q / (double)p) < ((double)best_q / (double)best_p)) {
+                    best_q = q;
+                    best_p = p;
+                    have_best = 1;
+                }
+            }
+            if (cur[0] == '\0' || strcmp(cur, "/") == 0) break;
+            char *slash = strrchr(cur, '/');
+            if (!slash || slash == cur) {
+                cur[0] = '\0';
+            } else {
+                *slash = '\0';
+            }
+        }
+    }
+
+    if (have_best) {
+        ERL_NIF_TERM qm = enif_make_new_map(env);
+        map_put(env, &qm, "quota_us", enif_make_int64(env, best_q));
+        map_put(env, &qm, "period_us", enif_make_int64(env, best_p));
+        map_put(env, root, "cgroup_cpu_quota", qm);
+    }
+
+    if (has_v2) {
+        char cur[1024];
+        snprintf(cur, sizeof(cur), "%s", cg_v2_rel);
+        for (int depth = 0; depth < 64; depth++) {
+            char path[1280];
+            if (cur[0] == '\0' || strcmp(cur, "/") == 0) {
+                snprintf(path, sizeof(path), "/sys/fs/cgroup/cpuset.cpus.effective");
+            } else {
+                snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cpuset.cpus.effective", cur);
+            }
+            char *cs = read_file_alloc(path, 262144);
+            if (cs) {
+                map_put(env, root, "cgroup_cpuset", parse_cpulist_to_erl(env, cs));
+                free(cs);
+                break;
+            }
+            if (cur[0] == '\0' || strcmp(cur, "/") == 0) break;
+            char *slash = strrchr(cur, '/');
+            if (!slash || slash == cur) {
+                cur[0] = '\0';
+            } else {
+                *slash = '\0';
+            }
+        }
+    }
+}
+
+static ERL_NIF_TERM read_proc_cpuinfo(ErlNifEnv *env) {
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (!f) return make_bin(env, "");
+
+    size_t cap = 16384;
+    size_t len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        fclose(f);
+        return make_bin(env, "");
+    }
+    int truncated = 0;
+    const size_t max_cap = 4 * 1024 * 1024;
+    for (;;) {
+        if (len == cap) {
+            if (cap >= max_cap) {
+                if (fgetc(f) != EOF) truncated = 1;
+                break;
+            }
+            size_t ncap = cap * 2;
+            if (ncap > max_cap) ncap = max_cap;
+            char *nb = (char *)realloc(buf, ncap);
+            if (!nb) {
+                if (fgetc(f) != EOF) truncated = 1;
+                break;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        size_t r = fread(buf + len, 1, cap - len, f);
+        len += r;
+        if (r == 0) break;
+    }
+    fclose(f);
+    if (truncated && len >= 2) {
+        /* Discard any trailing partial CPU block so cross-core flag intersection stays intact. */
+        size_t cut = len;
+        for (size_t i = len - 1; i > 0; i--) {
+            if (buf[i] == '\n' && buf[i - 1] == '\n') {
+                cut = i + 1;
+                break;
+            }
+        }
+        if (cut < len) len = cut;
+    }
+    ERL_NIF_TERM bin = make_bin_len(env, buf, len);
+    free(buf);
+    return bin;
+}
+
+static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
+    ERL_NIF_TERM root = enif_make_new_map(env);
+    map_put(env, &root, "os", make_host_os(env));
+    map_put(env, &root, "arch", make_host_arch(env));
+    map_put(env, &root, "endian", make_host_endian(env));
+    map_put(env, &root, "ptr_bits", enif_make_uint64(env, (uint64_t)(sizeof(void *) * 8)));
+
+#if defined(__GLIBC__)
+    char abi_buf[64];
+    snprintf(abi_buf, sizeof(abi_buf), "gnu%s", gnu_get_libc_version());
+    map_put(env, &root, "libc_abi", make_bin(env, abi_buf));
+#else
+    map_put(env, &root, "libc_abi", make_bin(env, "unknown"));
+#endif
+
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps > 0) map_put(env, &root, "page_size", enif_make_uint64(env, (uint64_t)ps));
+
+#if defined(_SC_LEVEL1_DCACHE_LINESIZE)
+    long cls = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+    if (cls > 0) map_put(env, &root, "cache_line_size", enif_make_uint64(env, (uint64_t)cls));
+#endif
+
+    size_t cpu_cnt = 0;
+    uint32_t max_cpu_id = 0;
+    uint32_t *cpu_ids = scan_cpu_ids(&cpu_cnt, &max_cpu_id);
+    if (!cpu_ids || cpu_cnt == 0) {
+        free(cpu_ids);
+        return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "sysfs_unavailable"));
+    }
+
+    /* Size sched_getaffinity buffer from possible CPUs and grow on EINVAL (supports >1024 / hotplug CPUs). */
+    uint32_t possible_max = max_cpu_id;
+    char *possible_str = read_file_alloc("/sys/devices/system/cpu/possible", 262144);
+    if (possible_str) {
+        uint32_t pm = max_id_in_cpulist(possible_str);
+        if (pm > possible_max) possible_max = pm;
+        free(possible_str);
+    }
+
+    size_t num_bits = (size_t)possible_max + 64u;
+    if (num_bits < 1024u) num_bits = 1024u;
+    size_t set_size = 0;
+    cpu_set_t *aff_set = NULL;
+    int have_aff = 0;
+    while (num_bits <= 65536u) {
+        set_size = CPU_ALLOC_SIZE(num_bits);
+        aff_set = CPU_ALLOC(num_bits);
+        if (!aff_set) break;
+        CPU_ZERO_S(set_size, aff_set);
+        if (sched_getaffinity(getpid(), set_size, aff_set) == 0) {
+            have_aff = 1;
+            break;
+        }
+        int err = errno;
+        CPU_FREE(aff_set);
+        aff_set = NULL;
+        if (err != EINVAL) break;
+        num_bits *= 2u;
+    }
+
+    /* Intel hybrid PMU lists if exposed */
+    char *core_str = read_file_alloc("/sys/devices/cpu_core/cpus", 262144);
+    if (core_str) {
+        map_put(env, &root, "intel_core_cpu_ids", parse_cpulist_to_erl(env, core_str));
+        free(core_str);
+    }
+    char *atom_str = read_file_alloc("/sys/devices/cpu_atom/cpus", 262144);
+    if (atom_str) {
+        map_put(env, &root, "intel_atom_cpu_ids", parse_cpulist_to_erl(env, atom_str));
+        free(atom_str);
+    }
+
+    ERL_NIF_TERM affinity_list = enif_make_list(env, 0);
+    ERL_NIF_TERM cpu_entries = enif_make_list(env, 0);
+
+    for (size_t i = cpu_cnt; i > 0; i--) {
+        uint32_t cid = cpu_ids[i - 1];
+        ERL_NIF_TERM cm = enif_make_new_map(env);
+        char path[256];
+        char small_buf[128];
+        int64_t iv = 0;
+        uint64_t uv = 0;
+
+        map_put(env, &cm, "id", enif_make_uint(env, cid));
+
+        int is_online = 1;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/online", cid);
+        if (read_file_i64(path, &iv)) {
+            is_online = (iv != 0);
+        }
+        map_put(env, &cm, "online", enif_make_atom(env, is_online ? "true" : "false"));
+
+        int is_schedulable = is_online && (have_aff ? ((size_t)cid < num_bits && CPU_ISSET_S(cid, set_size, aff_set) != 0) : 1);
+        map_put(env, &cm, "schedulable", enif_make_atom(env, is_schedulable ? "true" : "false"));
+        if (is_schedulable) {
+            affinity_list = enif_make_list_cell(env, enif_make_uint(env, cid), affinity_list);
+        }
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", cid);
+        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "package_id", enif_make_int64(env, iv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/die_id", cid);
+        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "die_id", enif_make_int64(env, iv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/cluster_id", cid);
+        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "cluster_id", enif_make_int64(env, iv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/core_id", cid);
+        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "core_id", enif_make_int64(env, iv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/core_cpus_list", cid);
+        char *sib_str = read_file_alloc(path, 262144);
+        if (!sib_str) {
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", cid);
+            sib_str = read_file_alloc(path, 262144);
+        }
+        if (sib_str) {
+            map_put(env, &cm, "thread_siblings", parse_cpulist_to_erl(env, sib_str));
+            free(sib_str);
+        }
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpu_capacity", cid);
+        if (read_file_u64(path, &uv) && uv > 0) map_put(env, &cm, "capacity", enif_make_uint64(env, uv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_min_freq", cid);
+        if (read_file_u64(path, &uv) && uv > 0) map_put(env, &cm, "min_freq_khz", enif_make_uint64(env, uv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", cid);
+        if (read_file_u64(path, &uv) && uv > 0) map_put(env, &cm, "max_freq_khz", enif_make_uint64(env, uv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/related_cpus", cid);
+        char *rel_str = read_file_alloc(path, 262144);
+        if (rel_str) {
+            for (char *q = rel_str; *q; q++) {
+                if (*q == ' ') *q = ',';
+            }
+            map_put(env, &cm, "related_cpus", parse_cpulist_to_erl(env, rel_str));
+            free(rel_str);
+        }
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/amd_pstate_highest_perf", cid);
+        if (read_file_u64(path, &uv) && uv > 0) map_put(env, &cm, "cppc_highest_perf", enif_make_uint64(env, uv));
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/regs/identification/midr_el1", cid);
+        if (read_file_u64(path, &uv) && uv > 0) map_put(env, &cm, "midr", enif_make_uint64(env, uv));
+
+        /* Cache entries per CPU */
+        ERL_NIF_TERM c_list = enif_make_list(env, 0);
+        for (int idx = 7; idx >= 0; idx--) {
+            char cdir[256];
+            snprintf(cdir, sizeof(cdir), "/sys/devices/system/cpu/cpu%u/cache/index%d", cid, idx);
+            char lvl_path[280];
+            snprintf(lvl_path, sizeof(lvl_path), "%s/level", cdir);
+            if (!read_file_u64(lvl_path, &uv) || uv == 0) continue;
+
+            ERL_NIF_TERM cinfo = enif_make_new_map(env);
+            map_put(env, &cinfo, "level", enif_make_uint64(env, uv));
+
+            snprintf(lvl_path, sizeof(lvl_path), "%s/type", cdir);
+            if (read_file_str(lvl_path, small_buf, sizeof(small_buf))) {
+                map_put(env, &cinfo, "type", make_bin(env, small_buf));
+            }
+            snprintf(lvl_path, sizeof(lvl_path), "%s/size", cdir);
+            if (read_file_str(lvl_path, small_buf, sizeof(small_buf))) {
+                map_put(env, &cinfo, "size_str", make_bin(env, small_buf));
+            }
+            snprintf(lvl_path, sizeof(lvl_path), "%s/coherency_line_size", cdir);
+            if (read_file_u64(lvl_path, &uv) && uv > 0) {
+                map_put(env, &cinfo, "line_size_bytes", enif_make_uint64(env, uv));
+            }
+            snprintf(lvl_path, sizeof(lvl_path), "%s/shared_cpu_list", cdir);
+            char *sh_str = read_file_alloc(lvl_path, 262144);
+            if (sh_str) {
+                map_put(env, &cinfo, "shared_cpu_ids", parse_cpulist_to_erl(env, sh_str));
+                free(sh_str);
+            }
+            c_list = enif_make_list_cell(env, cinfo, c_list);
+        }
+        map_put(env, &cm, "caches", c_list);
+
+        cpu_entries = enif_make_list_cell(env, cm, cpu_entries);
+    }
+
+    if (aff_set) CPU_FREE(aff_set);
+    free(cpu_ids);
+
+    map_put(env, &root, "linux_cpus", cpu_entries);
+    map_put(env, &root, "affinity_cpu_ids", affinity_list);
+    map_put(env, &root, "numa_nodes", probe_linux_numa(env));
+    probe_linux_cgroup(env, &root);
+    map_put(env, &root, "proc_cpuinfo", read_proc_cpuinfo(env));
+
+    /* Arch-specific kernel hardware capabilities */
+#if defined(__aarch64__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    map_put(env, &root, "linux_hwcap", enif_make_uint64(env, (uint64_t)hwcap));
+    map_put(env, &root, "linux_hwcap2", enif_make_uint64(env, (uint64_t)hwcap2));
+
+    /* SVE vector width (prctl PR_SVE_GET_VL = 51) vs SME streaming width (PR_SME_GET_VL = 64) */
+    uint64_t vlen = 128;
+#ifndef PR_SVE_GET_VL
+#define PR_SVE_GET_VL 51
+#endif
+#ifndef PR_SME_GET_VL
+#define PR_SME_GET_VL 64
+#endif
+    if (hwcap & (1UL << 22)) { /* HWCAP_SVE */
+        int vl = prctl(PR_SVE_GET_VL, 0, 0, 0, 0);
+        if (vl > 0) {
+            uint64_t bytes = (uint64_t)(vl & 0xffff);
+            if (bytes >= 16) vlen = bytes * 8;
+        }
+    }
+    map_put(env, &root, "vlen_bits", enif_make_uint64(env, vlen));
+
+    if (hwcap2 & (1UL << 23)) { /* HWCAP2_SME */
+        int svl = prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+        if (svl > 0) {
+            uint64_t bytes = (uint64_t)(svl & 0xffff);
+            if (bytes >= 16) {
+                map_put(env, &root, "sme_svl_bits", enif_make_uint64(env, bytes * 8));
+            }
+        }
+    }
+#elif defined(__x86_64__)
+    ERL_NIF_TERM x_vendor = enif_make_atom(env, "undefined");
+    ERL_NIF_TERM x_brand = enif_make_atom(env, "undefined");
+    ERL_NIF_TERM x_feats = enif_make_list(env, 0);
+    uint64_t x_vlen = 128;
+    probe_x86_cpuid(env, 0, &x_vendor, &x_brand, &x_feats, &x_vlen);
+    if (!enif_is_atom(env, x_vendor)) map_put(env, &root, "vendor", x_vendor);
+    if (!enif_is_atom(env, x_brand)) map_put(env, &root, "brand", x_brand);
+    map_put(env, &root, "isa_features", x_feats);
+    map_put(env, &root, "vlen_bits", enif_make_uint64(env, x_vlen));
+#elif defined(__riscv)
+    /* RISC-V extensions are parsed from /proc/cpuinfo isa strings. */
+#endif
+
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), root);
+}
+
+#endif /* __linux__ */
+
+/* ---------------- NIF Entrypoints ---------------- */
+
+static ERL_NIF_TERM nif_is_loaded(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    (void)argv;
+    return enif_make_atom(env, "true");
+}
+
+static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 0) return enif_make_badarg(env);
+#if defined(__APPLE__)
+    return probe_macos(env);
+#elif defined(__linux__)
+    return probe_linux(env);
+#else
+    return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "unsupported_os"));
+#endif
+}
+
+static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
+    (void)env;
+    (void)priv_data;
+    (void)load_info;
+    return 0;
+}
+
+static int on_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ERL_NIF_TERM load_info) {
+    (void)env;
+    (void)priv_data;
+    (void)old_priv_data;
+    (void)load_info;
+    return 0;
+}
+
+static ErlNifFunc nif_funcs[] = {
+    {"is_loaded", 0, nif_is_loaded, 0},
+    {"probe_raw", 0, nif_probe_raw, ERL_NIF_DIRTY_JOB_IO_BOUND}
+};
+
+ERL_NIF_INIT(silico_cpu_nif, nif_funcs, on_load, NULL, on_upgrade, NULL)

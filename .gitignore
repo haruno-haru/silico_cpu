@@ -1,0 +1,21 @@
+# Erlang / rebar3 / Mix
+_build/
+deps/
+doc/
+ebin/
+test_ebin/
+priv/*.so
+priv/*.dylib
+priv/*.dll
+*.dump
+rebar.lock
+mix.lock
+
+# Gleam
+build/
+manifest.toml
+
+# OS / Editor
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,662 @@
+-module(silico_cpu_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+live_host_probe_test() ->
+    {ok, Topo} = silico_cpu:topology(),
+    #{probe := Probe, host := Host, memory := Mem, isa := Isa, topology := T, affinity := Aff} = Topo,
+    ?assert(lists:member(maps:get(method, Probe), [nif, pure_erlang, beam])),
+    ?assertNot(maps:is_key(verified, Probe)),
+    ?assert(maps:get(logical_cpus, T) >= 1),
+    ?assert(maps:get(physical_cores, T) >= 1),
+    ?assert(length(maps:get(perf_levels, T)) >= 1),
+    ?assert(length(maps:get(clusters, T)) >= 1),
+    ?assert(length(maps:get(cpus, T)) >= 1),
+    ?assert(length(maps:get(cpu_ids, Aff)) >= 1),
+    ?assert(is_list(maps:get(features, Isa))),
+    ?assert(is_list(maps:get(vendor_extensions, Isa))),
+    ?assert(lists:member(maps:get(ptr_bits, Host), [32, 64])),
+    case maps:get(method, Probe) of
+        nif ->
+            ?assert(maps:get(page_size, Mem) >= 4096);
+        pure_erlang ->
+            ok;
+        beam ->
+            ok
+    end,
+    {ok, Caps} = silico_cpu:capabilities(Topo),
+    ?assert(maps:is_key(<<"cpu.arch">>, Caps)),
+    ?assert(maps:is_key(<<"topology.logical_cpus">>, Caps)),
+    ?assert(maps:is_key(<<"topology.affinity_cpu_ids">>, Caps)),
+    ?assertNot(maps:is_key(<<"cpu.verified">>, Caps)),
+    ?assert(maps:is_key(<<"abi.os">>, Caps)),
+    {ok, Summary} = silico_cpu:format_topology(Topo),
+    ?assert(is_binary(Summary) andalso byte_size(Summary) > 20),
+    ?assert(binary:match(Summary, <<"method=">>) =/= nomatch),
+    ?assert(binary:match(Summary, <<"Affinity:">>) =/= nomatch),
+    ?assertEqual(nomatch, binary:match(Summary, <<"verified=">>)),
+    {ok, Sct} = silico_cpu:beam_sct(Topo),
+    ?assert(is_binary(Sct) andalso byte_size(Sct) >= 5).
+
+beam_fallback_and_option_validation_test() ->
+    {ok, Topo} = silico_cpu:topology(#{method => beam}),
+    ?assertEqual(beam, maps:get(method, maps:get(probe, Topo))),
+    ?assertEqual(virtual, maps:get(scheduling_model, maps:get(affinity, Topo))),
+    %% Cached read returns identical snapshot; force_refresh re-probes cleanly
+    {ok, Topo2} = silico_cpu:topology(#{method => beam}),
+    ?assertEqual(Topo, Topo2),
+    {ok, Topo3} = silico_cpu:topology(#{method => beam, force_refresh => true}),
+    ?assertEqual(beam, maps:get(method, maps:get(probe, Topo3))),
+    %% Strict option validation
+    ?assertMatch({error, {invalid_method, bogus}}, silico_cpu:topology(#{method => bogus})),
+    ?assertMatch({error, {unknown_options, [force]}}, silico_cpu:topology(#{force => true})),
+    ?assertMatch({error, {invalid_option, {force_refresh, yes}}}, silico_cpu:topology(#{force_refresh => yes})),
+    %% Live affinity probe accepts opts and reads directly from snapshot
+    {ok, LiveAff} = silico_cpu:affinity(#{method => beam}),
+    ?assertEqual(virtual, maps:get(scheduling_model, LiveAff)),
+    {ok, SnapAff} = silico_cpu:affinity(Topo),
+    ?assertEqual(maps:get(affinity, Topo), SnapAff).
+
+logical_cpu_and_has_feature_helpers_test() ->
+    Raw = #{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        isa_features => [<<"neon">>, <<"bf16">>, <<"i8mm">>],
+        vendor_extensions => [<<"apple.amx_v2">>],
+        beam_cpus => [
+            #{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0},
+            #{id => 4, online => true, schedulable => true, package_id => 0, core_id => 1},
+            #{id => 7, online => true, schedulable => true, package_id => 0, core_id => 2}
+        ]
+    },
+    Topo = silico_cpu:normalize_raw(Raw, pure_erlang),
+    %% Sparse logical CPU lookup (id 4 is at index 1, id 2 does not exist)
+    ?assertMatch({ok, #{id := 4}}, silico_cpu:logical_cpu(Topo, 4)),
+    ?assertMatch({ok, #{id := 7}}, silico_cpu:logical_cpu(Topo, 7)),
+    ?assertEqual(error, silico_cpu:logical_cpu(Topo, 2)),
+    %% has_feature checks standard features (atom or binary), excludes vendor_extensions
+    ?assertEqual(true, silico_cpu:has_feature(Topo, bf16)),
+    ?assertEqual(true, silico_cpu:has_feature(Topo, <<"bf16">>)),
+    ?assertEqual(false, silico_cpu:has_feature(Topo, sve2)),
+    ?assertEqual(false, silico_cpu:has_feature(Topo, <<"apple.amx_v2">>)),
+    ?assertEqual(false, silico_cpu:has_feature(Topo, <<"definitely_not_an_existing_atom_xyz">>)).
+
+nif_disable_precedence_test() ->
+    %% Default enabled
+    ?assertEqual(false, silico_cpu_nif:resolve_nif_disabled(#{}, true)),
+    %% Config nif: false disables NIF when env is unset
+    ?assertEqual(true, silico_cpu_nif:resolve_nif_disabled(#{}, false)),
+    %% Wasm target disables NIF when explicit env bools are unset
+    ?assertEqual(true, silico_cpu_nif:resolve_nif_disabled(#{mix_target => "WASM32"}, true)),
+    %% Env SILICO_CPU_NO_NIF strictly overrides config nif: false and wasm target
+    ?assertEqual(false, silico_cpu_nif:resolve_nif_disabled(#{no_nif => "0", mix_target => "wasm"}, false)),
+    ?assertEqual(false, silico_cpu_nif:resolve_nif_disabled(#{no_nif => " false "}, false)),
+    ?assertEqual(true, silico_cpu_nif:resolve_nif_disabled(#{no_nif => "1"}, true)),
+    ?assertEqual(true, silico_cpu_nif:resolve_nif_disabled(#{no_nif => "YES"}, true)),
+    %% SILICO_CPU_NO_NIF takes precedence over SILICO_CPU_PURE_ERLANG
+    ?assertEqual(false, silico_cpu_nif:resolve_nif_disabled(#{no_nif => "0", pure_erlang => "1"}, false)),
+    ?assertEqual(true, silico_cpu_nif:resolve_nif_disabled(#{no_nif => "1", pure_erlang => "0"}, true)),
+    %% SILICO_CPU_PURE_ERLANG overrides config nif: false
+    ?assertEqual(false, silico_cpu_nif:resolve_nif_disabled(#{pure_erlang => "no"}, false)),
+    ?assertEqual(true, silico_cpu_nif:resolve_nif_disabled(#{pure_erlang => "true"}, true)).
+
+otp_cpu_topology_shapes_test() ->
+    %% Single-core socket with non-list {logical, Id} directly under processor/node
+    Cpus1 = silico_cpu_beam:flatten_otp_topology([{processor, {logical, 0}}, {processor, {logical, 1}}]),
+    ?assertEqual(2, length(Cpus1)),
+    ?assertEqual([0, 1], [maps:get(package_id, C) || C <- Cpus1]),
+
+    Cpus2 = silico_cpu_beam:flatten_otp_topology([{node, {logical, 0}}]),
+    ?assertEqual([#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0, numa_node => 0}], Cpus2),
+
+    %% Documented 3-tuple form {Tag, InfoList, Sub}
+    Cpus3 = silico_cpu_beam:flatten_otp_topology([
+        {node, [{memory, local}], [
+            {processor, [{fast, true}], [
+                {core, [], [{thread, [], {logical, 0}}, {thread, [], {logical, 1}}]}
+            ]}
+        ]}
+    ]),
+    ?assertEqual(2, length(Cpus3)),
+    ?assertEqual([0, 0], [maps:get(core_id, C) || C <- Cpus3]),
+    ?assertEqual([0, 0], [maps:get(numa_node, C) || C <- Cpus3]).
+
+darwin_three_cluster_super_perf_fixture_test() ->
+    IokitCpus =
+        [#{id => I, online => true, schedulable => true, cluster_id => 0, cluster_type => <<"M">>, die_id => 0} || I <- lists:seq(0, 5)] ++
+        [#{id => I, online => true, schedulable => true, cluster_id => 1, cluster_type => <<"M">>, die_id => 0} || I <- lists:seq(6, 11)] ++
+        [#{id => I, online => true, schedulable => true, cluster_id => 2, cluster_type => <<"P">>, die_id => 0} || I <- lists:seq(12, 17)],
+    Raw = #{
+        os => macos,
+        arch => aarch64,
+        endian => little,
+        ptr_bits => 64,
+        brand => <<"ARM64 Desktop 18c">>,
+        vendor => <<"Apple">>,
+        logical_cpus => 18,
+        physical_cores => 18,
+        packages => 1,
+        page_size => 16384,
+        cache_line_size => 128,
+        darwin_perf_levels => [
+            #{index => 0, name => <<"Super">>, physical_cores => 6, logical_cpus => 6, l1i_bytes => 196608, l1d_bytes => 131072, l2_bytes => 16777216, cpus_per_l2 => 6},
+            #{index => 1, name => <<"Performance">>, physical_cores => 12, logical_cpus => 12, l1i_bytes => 131072, l1d_bytes => 65536, l2_bytes => 8388608, cpus_per_l2 => 6}
+        ],
+        darwin_iokit_cpus => IokitCpus,
+        isa_features => [<<"neon">>, <<"lse">>, <<"fp16">>, <<"dotprod">>, <<"bf16">>, <<"i8mm">>, <<"sme">>, <<"sme2">>],
+        vendor_extensions => [],
+        vlen_bits => 128,
+        sme_svl_bits => 512
+    },
+    Topo = silico_cpu:normalize_raw(Raw, nif),
+    #{topology := T, isa := Isa, memory := Mem} = Topo,
+    ?assertEqual(true, maps:get(is_hybrid, T)),
+    ?assertEqual(16384, maps:get(page_size, Mem)),
+    ?assertEqual(<<"armv9.2-a">>, maps:get(profile, Isa)),
+    ?assertEqual(128, maps:get(vlen_bits, Isa)),
+    ?assertEqual(512, maps:get(sme_svl_bits, Isa)),
+    ?assertNot(lists:member(sve, maps:get(features, Isa))),
+    ?assert(lists:member(sme2, maps:get(features, Isa))),
+    [Pl0, Pl1] = maps:get(perf_levels, T),
+    ?assertEqual(0, maps:get(rank, Pl0)),
+    ?assertEqual(<<"Super">>, maps:get(name, Pl0)),
+    ?assertEqual(super, maps:get(role, Pl0)),
+    ?assertNot(maps:is_key(microarch, Pl0)),
+    ?assertEqual(lists:seq(12, 17), maps:get(cpu_ids, Pl0)),
+    ?assertEqual(1, maps:get(rank, Pl1)),
+    ?assertEqual(<<"Performance">>, maps:get(name, Pl1)),
+    ?assertEqual(performance, maps:get(role, Pl1)),
+    ?assertNot(maps:is_key(microarch, Pl1)),
+    ?assertEqual(lists:seq(0, 11), maps:get(cpu_ids, Pl1)),
+    %% Dense cluster IDs 0, 1, 2 fastest-first
+    [Cl0, Cl1, Cl2] = maps:get(clusters, T),
+    ?assertEqual([0, 1, 2], [maps:get(id, C) || C <- [Cl0, Cl1, Cl2]]),
+    ?assertEqual(lists:seq(12, 17), maps:get(cpu_ids, Cl0)),
+    ?assertEqual(lists:seq(0, 5), maps:get(cpu_ids, Cl1)),
+    ?assertEqual(lists:seq(6, 11), maps:get(cpu_ids, Cl2)).
+
+linux_heterogeneous_prime_highest_id_ranking_test() ->
+    MakeCpu = fun(Id, Cap, MaxF, Rel, Midr) ->
+        #{id => Id, online => true, schedulable => true, package_id => 0, die_id => 0, cluster_id => 0, core_id => Id,
+          capacity => Cap, min_freq_khz => 300000, max_freq_khz => MaxF, related_cpus => Rel, midr => Midr, caches => []}
+    end,
+    Cpus =
+        [MakeCpu(I, 382, 1958400, [0, 1, 2, 3], 16#412fd050) || I <- [0, 1, 2, 3]] ++
+        [MakeCpu(I, 889, 2400000, [4, 5, 6], 16#411fd411) || I <- [4, 5, 6]] ++
+        [MakeCpu(7, 1024, 2707200, [7], 16#411fd411)],
+    Raw = #{
+        os => linux,
+        arch => aarch64,
+        endian => little,
+        ptr_bits => 64,
+        page_size => 4096,
+        linux_cpus => Cpus,
+        affinity_cpu_ids => lists:seq(0, 7),
+        numa_nodes => [#{id => 0, cpu_ids => lists:seq(0, 7), distances => [10]}]
+    },
+    Topo = silico_cpu:normalize_raw(Raw, nif),
+    #{topology := T} = Topo,
+    ?assertEqual(true, maps:get(is_hybrid, T)),
+    [P0, P1, P2] = maps:get(perf_levels, T),
+    ?assertEqual([7], maps:get(cpu_ids, P0)),
+    ?assertEqual(super, maps:get(role, P0)),
+    ?assertEqual(<<"Cortex-A78">>, maps:get(microarch, P0)),
+    ?assertEqual([4, 5, 6], maps:get(cpu_ids, P1)),
+    ?assertEqual(performance, maps:get(role, P1)),
+    ?assertEqual([0, 1, 2, 3], maps:get(cpu_ids, P2)),
+    ?assertEqual(efficiency, maps:get(role, P2)),
+    ?assertEqual(<<"Cortex-A55">>, maps:get(microarch, P2)),
+    ?assertEqual(3, length(maps:get(clusters, T))),
+    ?assertEqual(sysfs_cpufreq, maps:get(source, hd(maps:get(clusters, T)))).
+
+linux_homogeneous_boost_jitter_and_offline_cpu_test() ->
+    %% Homogeneous x86_64 with Intel TBM3 / AMD CPPC favored core speeds + 2 offline CPUs.
+    MakeHomog = fun(Id, CoreId, Sibs, MaxF, Cppc) ->
+        #{id => Id, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => CoreId,
+          thread_siblings => Sibs, max_freq_khz => MaxF, cppc_highest_perf => Cppc,
+          caches => [
+              #{level => 2, type => <<"Unified">>, size_str => <<"1024K">>, line_size_bytes => 64, shared_cpu_ids => Sibs}
+          ]}
+    end,
+    Cpus = [
+        MakeHomog(0, 0, [0, 1], 5400000, 196),
+        MakeHomog(1, 0, [0, 1], 5400000, 196),
+        MakeHomog(2, 1, [2, 3], 5200000, 185),
+        MakeHomog(3, 1, [2, 3], 5200000, 185),
+        %% Offline CPUs lack topology/cpufreq/caches in sysfs
+        #{id => 4, online => false, schedulable => false, caches => []},
+        #{id => 5, online => false, schedulable => false, caches => []}
+    ],
+    Raw = #{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        page_size => 4096, linux_cpus => Cpus,
+        affinity_cpu_ids => [0, 1, 2, 3, 4, 5],
+        cgroup_cpuset => [0, 1, 2]
+    },
+    Topo = silico_cpu:normalize_raw(Raw, pure_erlang),
+    #{topology := T, affinity := Aff} = Topo,
+    ?assertEqual(false, maps:get(is_hybrid, T)),
+    ?assertEqual(4, maps:get(logical_cpus, T)),
+    ?assertEqual(2, maps:get(physical_cores, T)),
+    ?assertEqual(1, length(maps:get(perf_levels, T))),
+    [Pl0] = maps:get(perf_levels, T),
+    ?assertEqual(homogeneous, maps:get(role, Pl0)),
+    ?assertEqual(5400000, maps:get(max_freq_khz, Pl0)),
+    %% cgroup_cpuset intersected with online + process affinity
+    ?assertEqual([0, 1, 2], maps:get(cpu_ids, Aff)).
+
+linux_per_cluster_core_id_beam_sct_test() ->
+    MakeDtCpu = fun(Id, ClId, LocalCoreId, Cap, MaxF, Midr) ->
+        #{id => Id, online => true, schedulable => true, package_id => 0, die_id => 0,
+          cluster_id => ClId, core_id => LocalCoreId, thread_siblings => [Id],
+          capacity => Cap, max_freq_khz => MaxF, midr => Midr, caches => []}
+    end,
+    Cpus =
+        [MakeDtCpu(I, 0, I, 397, 1800000, 16#412fd050) || I <- [0, 1, 2, 3]] ++
+        [MakeDtCpu(4, 1, 0, 1024, 2400000, 16#414fd0b0),
+         MakeDtCpu(5, 1, 1, 1024, 2400000, 16#414fd0b0),
+         MakeDtCpu(6, 2, 0, 1024, 2400000, 16#414fd0b0),
+         MakeDtCpu(7, 2, 1, 1024, 2400000, 16#414fd0b0)],
+    Raw = #{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        page_size => 4096, linux_cpus => Cpus, affinity_cpu_ids => lists:seq(0, 7)
+    },
+    Topo = silico_cpu:normalize_raw(Raw, nif),
+    ?assertEqual(8, maps:get(physical_cores, maps:get(topology, Topo))),
+    {ok, Sct} = silico_cpu:beam_sct(Topo),
+    ?assertEqual(<<"L0c0p0:L1c1p0:L2c2p0:L3c3p0:L4c4p0:L5c5p0:L6c6p0:L7c7p0">>, Sct),
+    assert_erts_accepts_sct(Sct).
+
+linux_arm64_hwcap_bit_decoding_and_sve_vlen_test() ->
+    Hw1NoSha3 = (1 bsl 1) bor (1 bsl 15) bor (1 bsl 16),
+    Raw1 = #{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        linux_hwcap => Hw1NoSha3, linux_hwcap2 => 0,
+        beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
+    },
+    Isa1 = maps:get(isa, silico_cpu:normalize_raw(Raw1, nif)),
+    Feats1 = maps:get(features, Isa1),
+    ?assert(lists:member(neon, Feats1)),
+    ?assert(lists:member(rcpc, Feats1)),
+    ?assertNot(lists:member(sha3, Feats1)),
+    ?assertEqual(128, maps:get(vlen_bits, Isa1)),
+
+    %% SVE2 + SME2 + EBF16 without explicit vlen_bits: must resolve to armv9.2-a and omit unknown vlen_bits
+    Hw1Full = (1 bsl 1) bor (1 bsl 8) bor (1 bsl 9) bor (1 bsl 13) bor (1 bsl 14) bor (1 bsl 17) bor (1 bsl 20) bor (1 bsl 22),
+    Hw2Full = (1 bsl 1) bor (1 bsl 9) bor (1 bsl 12) bor (1 bsl 13) bor (1 bsl 14) bor (1 bsl 17) bor (1 bsl 23) bor (1 bsl 32) bor (1 bsl 37),
+    Raw2 = #{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        linux_hwcap => Hw1Full, linux_hwcap2 => Hw2Full,
+        beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
+    },
+    Isa2 = maps:get(isa, silico_cpu:normalize_raw(Raw2, pure_erlang)),
+    Feats2 = maps:get(features, Isa2),
+    ?assertEqual(<<"armv9.2-a">>, maps:get(profile, Isa2)),
+    ?assertNot(maps:is_key(vlen_bits, Isa2)),
+    ?assert(lists:member(ebf16, Feats2)),
+    ?assert(lists:member(jscvt, Feats2)),
+    ?assert(lists:member(fcma, Feats2)),
+    ?assert(lists:member(sha3, Feats2)),
+    ?assert(lists:member(sve2, Feats2)),
+    ?assert(lists:member(sve_i8mm, Feats2)),
+    ?assert(lists:member(sme2, Feats2)).
+
+linux_proc_auxv_and_cgroup_v1_parser_test() ->
+    Aux64 = <<
+        6:64/unsigned-little, 16384:64/unsigned-little,
+        16:64/unsigned-little, 16#1234:64/unsigned-little,
+        26:64/unsigned-little, 16#5678:64/unsigned-little,
+        0:64/unsigned-little, 0:64/unsigned-little,
+        6:64/unsigned-little, 4096:64/unsigned-little
+    >>,
+    Parsed64 = silico_cpu_linux_pure:parse_auxv(Aux64, 64, little),
+    ?assertEqual(16384, maps:get(page_size, Parsed64)),
+    ?assertEqual(16#1234, maps:get(hwcap, Parsed64)),
+    ?assertEqual(16#5678, maps:get(hwcap2, Parsed64)),
+
+    Aux32Be = <<
+        6:32/unsigned-big, 4096:32/unsigned-big,
+        16:32/unsigned-big, 16#ff:32/unsigned-big,
+        0:32/unsigned-big, 0:32/unsigned-big
+    >>,
+    Parsed32 = silico_cpu_linux_pure:parse_auxv(Aux32Be, 32, big),
+    ?assertEqual(4096, maps:get(page_size, Parsed32)),
+    ?assertEqual(16#ff, maps:get(hwcap, Parsed32)),
+
+    CgV1 = <<"5:cpuacct,cpu:/docker/abc123\n2:memory:/docker/abc123\n">>,
+    ?assertEqual("/docker/abc123", silico_cpu_linux_pure:parse_cgroup_v1_cpu_path(CgV1)).
+
+darwin_pure_sysctl_parser_and_mailbox_isolation_test() ->
+    SampleArm = <<
+        "hw.pagesize: 16384\n"
+        "hw.cachelinesize: 128\n"
+        "hw.logicalcpu: 10\n"
+        "hw.physicalcpu: 10\n"
+        "hw.packages: 1\n"
+        "hw.nperflevels: 2\n"
+        "machdep.cpu.brand_string: ARM64 SoC 10c\n"
+        "hw.perflevel0.name: Performance\n"
+        "hw.perflevel0.physicalcpu: 6\n"
+        "hw.perflevel0.logicalcpu: 6\n"
+        "hw.perflevel0.l2cachesize: 16777216\n"
+        "hw.perflevel0.cpusperl2: 6\n"
+        "hw.perflevel1.name: Efficiency\n"
+        "hw.perflevel1.physicalcpu: 4\n"
+        "hw.perflevel1.logicalcpu: 4\n"
+        "hw.perflevel1.l2cachesize: 4194304\n"
+        "hw.perflevel1.cpusperl2: 4\n"
+        "hw.optional.neon: 1\n"
+        "hw.optional.armv8_crc32: 1\n"
+        "hw.optional.arm.FEAT_FP16: 1\n"
+        "hw.optional.arm.FEAT_BF16: 1\n"
+        "hw.optional.arm.FEAT_I8MM: 1\n"
+        "hw.optional.arm.FEAT_SME: 1\n"
+        "hw.optional.arm.FEAT_SME2: 1\n"
+        "hw.optional.arm.sme_max_svl_b: 64\n"
+        "hw.optional.amx_version: 2\n"
+    >>,
+    {ok, RawArm} = silico_cpu_darwin_pure:parse_sysctl_output(SampleArm, #{arch => aarch64, endian => little, ptr_bits => 64}),
+    TopoArm = silico_cpu:normalize_raw(RawArm, pure_erlang),
+    ?assertEqual(16384, maps:get(page_size, maps:get(memory, TopoArm))),
+    ?assertEqual(512, maps:get(sme_svl_bits, maps:get(isa, TopoArm))),
+    ?assertEqual([<<"apple.amx_v2">>], maps:get(vendor_extensions, maps:get(isa, TopoArm))),
+    ?assert(lists:member(crc32, maps:get(features, maps:get(isa, TopoArm)))),
+
+    %% Intel Mac dotted tokens + extfeatures lzcnt + lazy AVX-512 sysctls + L3 cache
+    SampleIntel = <<
+        "hw.pagesize: 4096\n"
+        "hw.cachelinesize: 64\n"
+        "hw.logicalcpu: 8\n"
+        "hw.physicalcpu: 4\n"
+        "hw.packages: 1\n"
+        "hw.l3cachesize: 16777216\n"
+        "machdep.cpu.brand_string: Intel Core x86_64\n"
+        "machdep.cpu.features: SSE SSE2 SSE3 SSSE3 SSE4.1 SSE4.2 POPCNT CX16 AVX1.0 FMA F16C MOVBE XSAVE\n"
+        "machdep.cpu.leaf7_features: AVX2 BMI1 BMI2 AVX512VNNI\n"
+        "machdep.cpu.extfeatures: SYSCALL XD 1GBPAGE EM64T LAHF LZCNT\n"
+        "hw.optional.avx512f: 1\n"
+        "hw.optional.avx512dq: 1\n"
+        "hw.optional.avx512cd: 1\n"
+        "hw.optional.avx512bw: 1\n"
+        "hw.optional.avx512vl: 1\n"
+    >>,
+    {ok, RawIntel} = silico_cpu_darwin_pure:parse_sysctl_output(SampleIntel, #{arch => x86_64, endian => little, ptr_bits => 64}),
+    TopoIntel = silico_cpu:normalize_raw(RawIntel, pure_erlang),
+    ?assertEqual(<<"x86-64-v4">>, maps:get(profile, maps:get(isa, TopoIntel))),
+    ?assertEqual(512, maps:get(vlen_bits, maps:get(isa, TopoIntel))),
+    ?assert(lists:member(avx512_vnni, maps:get(features, maps:get(isa, TopoIntel)))),
+    ?assert(lists:member(lzcnt, maps:get(features, maps:get(isa, TopoIntel)))),
+    ?assertEqual(8, maps:get(logical_cpus, maps:get(topology, TopoIntel))),
+    ?assertEqual(1, length(maps:get(caches, maps:get(topology, TopoIntel)))),
+
+    %% Verify calling pure_erlang under trap_exit leaves zero stray EXIT messages
+    case os:type() of
+        {unix, darwin} ->
+            OldTrap = process_flag(trap_exit, true),
+            try
+                {ok, _} = silico_cpu:topology(#{method => pure_erlang}),
+                receive
+                    Msg -> ?assertEqual(no_stray_message, Msg)
+                after 0 ->
+                    ok
+                end
+            after
+                process_flag(trap_exit, OldTrap)
+            end;
+        _ ->
+            ok
+    end.
+
+linux_x86_hybrid_cgroup_numa_and_erts_sct_test() ->
+    MakeX86 = fun(Id, CoreId, Sibs, MaxF, L2Shared) ->
+        #{id => Id, online => true, schedulable => Id =< 5, package_id => 0, die_id => 0, core_id => CoreId,
+          thread_siblings => Sibs, max_freq_khz => MaxF,
+          caches => [
+              #{level => 1, type => <<"Data">>, size_str => <<"48K">>, line_size_bytes => 64, shared_cpu_ids => Sibs},
+              #{level => 2, type => <<"Unified">>, size_str => <<"1280K">>, line_size_bytes => 64, shared_cpu_ids => L2Shared}
+          ]}
+    end,
+    Cpus = [
+        MakeX86(0, 0, [0, 1], 5200000, [0, 1]),
+        MakeX86(1, 0, [0, 1], 5200000, [0, 1]),
+        MakeX86(2, 1, [2, 3], 5200000, [2, 3]),
+        MakeX86(3, 1, [2, 3], 5200000, [2, 3]),
+        MakeX86(4, 2, [4], 4100000, [4, 5, 6, 7]),
+        MakeX86(5, 3, [5], 4100000, [4, 5, 6, 7]),
+        MakeX86(6, 4, [6], 4100000, [4, 5, 6, 7]),
+        MakeX86(7, 5, [7], 4100000, [4, 5, 6, 7])
+    ],
+    ProcBin = <<"processor\t: 0\nflags\t\t: sse sse2 pni ssse3 sse4_1 sse4_2 cx16 lahf_lm movbe xsave abm popcnt avx avx2 fma bmi1 bmi2 f16c avx512f\n\n"
+                "processor\t: 4\nflags\t\t: sse sse2 pni ssse3 sse4_1 sse4_2 cx16 lahf_lm movbe xsave abm popcnt avx avx2 fma bmi1 bmi2 f16c\n">>,
+    Raw = #{
+        os => linux,
+        arch => x86_64,
+        endian => little,
+        ptr_bits => 64,
+        page_size => 4096,
+        libc_abi => <<"gnu2.43">>,
+        linux_cpus => Cpus,
+        intel_core_cpu_ids => [0, 1, 2, 3],
+        intel_atom_cpu_ids => [4, 5, 6, 7],
+        affinity_cpu_ids => [0, 1, 2, 3, 4, 5],
+        cgroup_cpu_quota => #{quota_us => 250000, period_us => 100000},
+        numa_nodes => [
+            #{id => 0, cpu_ids => [0, 1, 2, 3], distances => [10, 20]},
+            #{id => 1, cpu_ids => [4, 5, 6, 7], distances => [20, 10]}
+        ],
+        proc_cpuinfo => ProcBin,
+        %% CPUID on core 0 reports avx512f + vlen_bits=512, but intersection with /proc/cpuinfo
+        %% must drop avx512f AND derive vlen_bits=256 from the final feature set.
+        vlen_bits => 512,
+        isa_features => [<<"sse">>, <<"sse2">>, <<"sse3">>, <<"ssse3">>, <<"sse4_1">>, <<"sse4_2">>,
+                         <<"cx16">>, <<"lahf_lm">>, <<"movbe">>, <<"xsave">>, <<"lzcnt">>, <<"popcnt">>,
+                         <<"avx">>, <<"avx2">>, <<"fma">>, <<"bmi1">>, <<"bmi2">>, <<"f16c">>, <<"avx512f">>]
+    },
+    Topo = silico_cpu:normalize_raw(Raw, nif),
+    #{topology := T, isa := Isa, affinity := Aff, memory := Mem} = Topo,
+    ?assertEqual(tso, maps:get(memory_model, Mem)),
+    ?assertEqual(64, maps:get(cache_line_size, Mem)),
+    ?assertEqual(<<"x86-64-v3">>, maps:get(profile, Isa)),
+    ?assertEqual(256, maps:get(vlen_bits, Isa)),
+    ?assertNot(lists:member(avx512f, maps:get(features, Isa))),
+    ?assertNot(maps:is_key(sme_svl_bits, Isa)),
+    ?assertEqual(8, maps:get(logical_cpus, T)),
+    ?assertEqual(6, maps:get(physical_cores, T)),
+    [P0, P1] = maps:get(perf_levels, T),
+    ?assertEqual(performance, maps:get(role, P0)),
+    ?assertNot(maps:is_key(name, P0)),
+    ?assertNot(maps:is_key(microarch, P0)),
+    ?assertEqual([0, 1, 2, 3], maps:get(cpu_ids, P0)),
+    ?assertEqual(efficiency, maps:get(role, P1)),
+    ?assertNot(maps:is_key(name, P1)),
+    ?assertNot(maps:is_key(microarch, P1)),
+    ?assertEqual([4, 5, 6, 7], maps:get(cpu_ids, P1)),
+    ?assertEqual([0, 1, 2, 3, 4, 5], maps:get(cpu_ids, Aff)),
+    ?assertEqual(2.5, maps:get(effective_cpus, maps:get(cgroup_cpu_quota, Aff))),
+    {ok, Summary} = silico_cpu:format_topology(Topo),
+    ?assert(binary:match(Summary, <<"Affinity: cpus=[0-5], quota=2.50, model=hard_affinity">>) =/= nomatch),
+    %% Sub-NUMA (2 NUMA nodes in package 0) + SMT must produce valid L..t..c..N..p string accepted by ERTS!
+    {ok, Sct} = silico_cpu:beam_sct(Topo),
+    ?assertEqual(<<"L0t0c0N0p0:L1t1c0N0p0:L2t0c1N0p0:L3t1c1N0p0:L4t0c0N1p0:L5t0c1N1p0:L6t0c2N1p0:L7t0c3N1p0">>, Sct),
+    assert_erts_accepts_sct(Sct).
+
+cross_socket_multi_numa_and_beam_sct_erts_test() ->
+    %% 2 sockets, 1 NUMA node per socket, 2 SMT threads per core -> L..t..c..p..N
+    MakeCpu = fun(Id, Pkg, CoreId, Sibs) ->
+        #{id => Id, online => true, schedulable => true, package_id => Pkg, die_id => 0, core_id => CoreId,
+          thread_siblings => Sibs, caches => []}
+    end,
+    Raw = #{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64, page_size => 4096,
+        linux_cpus => [
+            MakeCpu(0, 0, 0, [0, 1]), MakeCpu(1, 0, 0, [0, 1]),
+            MakeCpu(2, 1, 0, [2, 3]), MakeCpu(3, 1, 0, [2, 3])
+        ],
+        numa_nodes => [
+            #{id => 0, cpu_ids => [0, 1], distances => [10, 21]},
+            #{id => 1, cpu_ids => [2, 3], distances => [21, 10]}
+        ]
+    },
+    Topo = silico_cpu:normalize_raw(Raw, nif),
+    {ok, Sct} = silico_cpu:beam_sct(Topo),
+    ?assertEqual(<<"L0t0c0p0N0:L1t1c0p0N0:L2t0c0p1N1:L3t1c0p1N1">>, Sct),
+    assert_erts_accepts_sct(Sct),
+
+    %% Pure BEAM fallback with NUMA nodes emits lowercase 'n' (accepted by ERTS)
+    BeamRaw = #{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        beam_cpus => [
+            #{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0, numa_node => 0},
+            #{id => 1, online => true, schedulable => true, package_id => 1, core_id => 0, numa_node => 1}
+        ]
+    },
+    BeamTopo = silico_cpu:normalize_raw(BeamRaw, beam),
+    {ok, BeamSct} = silico_cpu:beam_sct(BeamTopo),
+    ?assertEqual(<<"L0c0p0n0:L1c0p1n1">>, BeamSct),
+    assert_erts_accepts_sct(BeamSct).
+
+flat_fallback_multi_socket_cluster_integrity_test() ->
+    Raw = #{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        logical_cpus => 4, physical_cores => 4,
+        beam_cpus => [
+            #{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0},
+            #{id => 1, online => true, schedulable => true, package_id => 0, core_id => 1},
+            #{id => 2, online => true, schedulable => true, package_id => 1, core_id => 0},
+            #{id => 3, online => true, schedulable => true, package_id => 1, core_id => 1}
+        ]
+    },
+    Topo = silico_cpu:normalize_raw(Raw, beam),
+    #{clusters := Cls, cpus := Cpus} = maps:get(topology, Topo),
+    ?assertEqual(2, length(Cls)),
+    ValidClIds = [maps:get(id, Cl) || Cl <- Cls],
+    ?assert(lists:all(fun(C) -> lists:member(maps:get(cluster_id, C), ValidClIds) end, Cpus)).
+
+riscv_vendor_ext_and_cross_hart_intersection_test() ->
+    RawThead = #{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdc_zba_zbb_xtheadvector\n">>,
+        beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
+    },
+    TopoThead = silico_cpu:normalize_raw(RawThead, pure_erlang),
+    IsaT = maps:get(isa, TopoThead),
+    ?assertNot(lists:member(v1_0, maps:get(features, IsaT))),
+    ?assert(lists:member(<<"thead.vector071">>, maps:get(vendor_extensions, IsaT))),
+
+    %% Hart 0 has v + zicond, hart 1 lacks v -> cross-hart intersection drops v1_0 and downgrades to rva22u64
+    RawAsym = #{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdcv_zba_zbb_zbs_zicond\n\n"
+                          "processor\t: 1\nisa\t\t: rv64imafdc_zba_zbb_zbs_zicond\n">>,
+        beam_cpus => [
+            #{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0},
+            #{id => 1, online => true, schedulable => true, package_id => 0, core_id => 1}
+        ]
+    },
+    IsaAsym = maps:get(isa, silico_cpu:normalize_raw(RawAsym, pure_erlang)),
+    ?assertNot(lists:member(v1_0, maps:get(features, IsaAsym))),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, IsaAsym)),
+
+    RawRva23 = #{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdcv_zba_zbb_zbs_zicond\n">>,
+        beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
+    },
+    IsaR = maps:get(isa, silico_cpu:normalize_raw(RawRva23, pure_erlang)),
+    ?assert(lists:member(v1_0, maps:get(features, IsaR))),
+    ?assertEqual(<<"rva23u64">>, maps:get(profile, IsaR)).
+
+wasm_virtual_cpu_fallback_test() ->
+    ?assertEqual({wasm32, true}, silico_cpu_beam:detect_arch("wasm32-unknown-wasi")),
+    ?assertEqual({wasm64, true}, silico_cpu_beam:detect_arch("wasm64-unknown-wasi")),
+
+    RawWasm32 = #{
+        os => wasm,
+        arch => wasm32,
+        endian => little,
+        ptr_bits => 32,
+        logical_cpus => 4,
+        physical_cores => 4,
+        beam_cpus => [#{id => I, online => true, schedulable => true, package_id => 0, core_id => I} || I <- [0, 1, 2, 3]],
+        affinity_cpu_ids => [0, 1, 2, 3],
+        warnings => [<<"wasm_virtual_cpu_topology">>]
+    },
+    Topo32 = silico_cpu:normalize_raw(RawWasm32, beam),
+    ?assertEqual(beam, maps:get(method, maps:get(probe, Topo32))),
+    ?assertEqual(wasm, maps:get(os, maps:get(host, Topo32))),
+    ?assertEqual(wasm32, maps:get(arch, maps:get(host, Topo32))),
+    ?assertEqual(32, maps:get(ptr_bits, maps:get(host, Topo32))),
+    ?assertEqual(4, maps:get(logical_cpus, maps:get(topology, Topo32))),
+    ?assertEqual(virtual, maps:get(scheduling_model, maps:get(affinity, Topo32))),
+
+    RawWasm64 = #{
+        os => wasm,
+        arch => wasm64,
+        endian => little,
+        ptr_bits => 64,
+        logical_cpus => 2,
+        physical_cores => 2,
+        beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0},
+                      #{id => 1, online => true, schedulable => true, package_id => 0, core_id => 1}],
+        affinity_cpu_ids => [0, 1],
+        warnings => [<<"wasm_virtual_cpu_topology">>]
+    },
+    Topo64 = silico_cpu:normalize_raw(RawWasm64, beam),
+    ?assertEqual(beam, maps:get(method, maps:get(probe, Topo64))),
+    ?assertEqual(wasm64, maps:get(arch, maps:get(host, Topo64))),
+    ?assertEqual(64, maps:get(ptr_bits, maps:get(host, Topo64))),
+    ?assertEqual(2, maps:get(logical_cpus, maps:get(topology, Topo64))).
+
+midr_and_size_helpers_test() ->
+    ?assertEqual(<<"Cortex-A720">>, silico_cpu_normalize:decode_midr(16#410fd811)),
+    ?assertEqual(<<"Cortex-A520">>, silico_cpu_normalize:decode_midr(16#410fd801)),
+    ?assertEqual(<<"Cortex-A76">>, silico_cpu_normalize:decode_midr(16#414fd0b0)),
+    ?assertEqual(undefined, silico_cpu_normalize:decode_midr(16#61000230)),
+    ?assertEqual(65536, silico_cpu_normalize:parse_size_bytes(<<"64K">>)),
+    ?assertEqual(16777216, silico_cpu_normalize:parse_size_bytes(<<"16M">>)),
+    ?assertEqual([0, 1, 2, 3, 6, 7], silico_cpu_linux_pure:parse_cpulist("0-3,6-7")).
+
+stdlib_json_encodable_test() ->
+    %% Normalized Erlang maps contain only JSON-encodable terms and omit undefined keys
+    {ok, Topo} = silico_cpu:topology(),
+    {ok, Caps} = silico_cpu:capabilities(Topo),
+    case code:ensure_loaded(json) of
+        {module, json} ->
+            TopoJson = iolist_to_binary(json:encode(Topo)),
+            ?assertEqual(nomatch, binary:match(TopoJson, <<"\"undefined\"">>)),
+            Decoded = json:decode(TopoJson),
+            ?assert(is_map(maps:get(<<"probe">>, Decoded))),
+            ?assert(is_map(maps:get(<<"topology">>, Decoded))),
+            ?assert(is_list(maps:get(<<"cpu_ids">>, maps:get(<<"affinity">>, Decoded)))),
+            CapsJson = iolist_to_binary(json:encode(Caps)),
+            ?assert(is_map(json:decode(CapsJson)));
+        _ ->
+            ok
+    end.
+
+assert_erts_accepts_sct(SctBin) ->
+    case os:find_executable("erl") of
+        false ->
+            ok;
+        ErlPath ->
+            Port = erlang:open_port(
+                {spawn_executable, ErlPath},
+                [
+                    {args, ["+sct", binary_to_list(SctBin), "-noshell", "-eval", "halt(0)."]},
+                    binary,
+                    exit_status,
+                    hide,
+                    stderr_to_stdout
+                ]
+            ),
+            Status = collect_exit(Port),
+            ?assertEqual(0, Status)
+    end.
+
+collect_exit(Port) ->
+    receive
+        {Port, {data, _}} -> collect_exit(Port);
+        {Port, {exit_status, Status}} -> Status
+    after 5000 ->
+        catch erlang:port_close(Port),
+        timeout
+    end.

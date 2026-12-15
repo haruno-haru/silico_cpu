@@ -1,0 +1,1882 @@
+-module(silico_cpu_normalize).
+
+-export([
+    normalize/2,
+    capabilities/1,
+    beam_sct/1,
+    format_topology/1,
+    decode_midr/1,
+    parse_size_bytes/1
+]).
+
+-spec normalize(map(), nif | pure_erlang | beam) -> map().
+normalize(Raw, Method) when is_map(Raw) ->
+    Os = maps:get(os, Raw, unknown),
+    Arch = maps:get(arch, Raw, unknown),
+    Endian = maps:get(endian, Raw, little),
+    PtrBits = maps:get(ptr_bits, Raw, 64),
+    ProcInfo = parse_proc_cpuinfo(maps:get(proc_cpuinfo, Raw, <<>>)),
+    Host = build_host(Raw, ProcInfo, Os, Arch, Endian, PtrBits),
+    Memory = build_memory(Raw, Arch),
+    Isa = build_isa(Raw, ProcInfo, Arch),
+    {Topo, AffinityIds} = build_topology(Raw, ProcInfo, Os, Arch, Memory),
+    Affinity = build_affinity(Raw, Os, AffinityIds, Method),
+    Probe = #{
+        method => Method,
+        warnings => maps:get(warnings, Raw, [])
+    },
+    strip_undefined(#{
+        probe => Probe,
+        host => Host,
+        memory => Memory,
+        isa => Isa,
+        topology => Topo,
+        affinity => Affinity
+    }).
+
+%% ---------------- Host & Memory ----------------
+
+build_host(Raw, ProcInfo, Os, Arch, Endian, PtrBits) ->
+    Brand =
+        case maps:get(brand, Raw, undefined) of
+            B when is_binary(B), byte_size(B) > 0 -> B;
+            _ -> maps:get(brand, ProcInfo, undefined)
+        end,
+    Vendor =
+        case maps:get(vendor, Raw, undefined) of
+            V when is_binary(V), byte_size(V) > 0 -> V;
+            _ -> maps:get(vendor, ProcInfo, undefined)
+        end,
+    Base = #{
+        os => Os,
+        arch => Arch,
+        endian => Endian,
+        ptr_bits => PtrBits,
+        brand => Brand,
+        vendor => Vendor
+    },
+    case maps:get(libc_abi, Raw, undefined) of
+        Abi when is_binary(Abi), byte_size(Abi) > 0 -> Base#{libc_abi => Abi};
+        _ -> Base
+    end.
+
+build_memory(Raw, Arch) ->
+    PageSize = maps:get(page_size, Raw, undefined),
+    LineSize0 = maps:get(cache_line_size, Raw, undefined),
+    LineSize =
+        case LineSize0 of
+            N when is_integer(N), N > 0 -> N;
+            _ -> infer_cache_line_from_linux_cpus(maps:get(linux_cpus, Raw, []))
+        end,
+    MemModel =
+        case Arch of
+            x86_64 -> tso;
+            x86 -> tso;
+            aarch64 -> weak;
+            arm -> weak;
+            riscv64 -> weak;
+            riscv32 -> weak;
+            _ -> undefined
+        end,
+    #{
+        page_size => PageSize,
+        cache_line_size => LineSize,
+        memory_model => MemModel
+    }.
+
+infer_cache_line_from_linux_cpus([]) ->
+    undefined;
+infer_cache_line_from_linux_cpus([Cpu | Rest]) ->
+    Caches = maps:get(caches, Cpu, []),
+    case [L || #{line_size_bytes := L} <- Caches, is_integer(L), L > 0] of
+        [First | _] -> First;
+        [] -> infer_cache_line_from_linux_cpus(Rest)
+    end.
+
+%% ---------------- ISA Normalization ----------------
+
+build_isa(Raw, ProcInfo, Arch) ->
+    {StdFeats, VendorExts} = extract_isa_features(Raw, ProcInfo, Arch),
+    Profile = infer_isa_profile(Arch, StdFeats),
+    Base0 = #{
+        profile => Profile,
+        features => StdFeats,
+        vendor_extensions => VendorExts
+    },
+    Base1 =
+        case Arch of
+            x86_64 ->
+                %% Always derive x86_64 vector width from the final cross-core intersected
+                %% feature set so vlen_bits never contradicts features.
+                case infer_vlen_bits(x86_64, StdFeats) of
+                    undefined -> Base0;
+                    V2 -> Base0#{vlen_bits => V2}
+                end;
+            _ ->
+                case maps:get(vlen_bits, Raw, undefined) of
+                    V when is_integer(V), V > 0 -> Base0#{vlen_bits => V};
+                    _ ->
+                        case infer_vlen_bits(Arch, StdFeats) of
+                            undefined -> Base0;
+                            V2 -> Base0#{vlen_bits => V2}
+                        end
+                end
+        end,
+    case {Arch, maps:get(sme_svl_bits, Raw, undefined)} of
+        {aarch64, S} when is_integer(S), S > 0 ->
+            Base1#{sme_svl_bits => S};
+        _ ->
+            Base1
+    end.
+
+extract_isa_features(Raw, ProcInfo, aarch64) ->
+    RawList = [normalize_arm_feat(F) || F <- maps:get(isa_features, Raw, [])],
+    HwcapFeats = decode_linux_arm64_hwcap(
+        maps:get(linux_hwcap, Raw, 0),
+        maps:get(linux_hwcap2, Raw, 0)
+    ),
+    ProcFeats = [normalize_arm_feat(F) || F <- maps:get(common_features, ProcInfo, [])],
+    All = lists:usort([F || F <- RawList ++ HwcapFeats ++ ProcFeats, F =/= undefined]),
+    VExt = lists:usort(maps:get(vendor_extensions, Raw, [])),
+    {All, VExt};
+extract_isa_features(Raw, ProcInfo, x86_64) ->
+    RawList = [F || F <- [normalize_x86_feat(X) || X <- maps:get(isa_features, Raw, [])], F =/= undefined],
+    ProcFeats = [F || F <- [normalize_x86_feat(X) || X <- maps:get(common_features, ProcInfo, [])], F =/= undefined],
+    All =
+        case {RawList, ProcFeats} of
+            {[], _} ->
+                lists:usort(ProcFeats);
+            {_, []} ->
+                lists:usort(RawList);
+            _ ->
+                %% Intersect CPUID+XGETBV with /proc/cpuinfo cross-core common flags
+                %% so hybrid CPUs expose only OS-enabled features supported by all cores.
+                ProcSet = sets:from_list(ProcFeats),
+                lists:usort([F || F <- RawList, sets:is_element(F, ProcSet)])
+        end,
+    VExt = lists:usort(maps:get(vendor_extensions, Raw, [])),
+    {All, VExt};
+extract_isa_features(Raw, ProcInfo, riscv64) ->
+    IsaStrs = maps:get(riscv_isas, ProcInfo, []),
+    {Std, Vend} =
+        case IsaStrs of
+            [] ->
+                {[], []};
+            _ ->
+                Parsed = [parse_riscv_isa(S) || S <- IsaStrs],
+                StdLists = [S || {S, _} <- Parsed],
+                VendLists = [V || {_, V} <- Parsed],
+                {intersect_lists(StdLists), intersect_lists(VendLists)}
+        end,
+    VExt = lists:usort(Vend ++ maps:get(vendor_extensions, Raw, [])),
+    {lists:usort(Std), VExt};
+extract_isa_features(Raw, _ProcInfo, _Other) ->
+    {[], lists:usort(maps:get(vendor_extensions, Raw, []))}.
+
+normalize_arm_feat(F) when is_atom(F) -> F;
+normalize_arm_feat(Bin) when is_binary(Bin) ->
+    case string:lowercase(binary_to_list(Bin)) of
+        "asimd" -> neon;
+        "neon" -> neon;
+        "asimdhp" -> fp16;
+        "fphp" -> fp16;
+        "fp16" -> fp16;
+        "asimddp" -> dotprod;
+        "dotprod" -> dotprod;
+        "atomics" -> lse;
+        "lse" -> lse;
+        "uscat" -> lse2;
+        "lse2" -> lse2;
+        "bf16" -> bf16;
+        "ebf16" -> ebf16;
+        "i8mm" -> i8mm;
+        "asimdfhm" -> fhm;
+        "fhm" -> fhm;
+        "fcma" -> fcma;
+        "jscvt" -> jscvt;
+        "lrcpc" -> rcpc;
+        "rcpc" -> rcpc;
+        "ilrcpc" -> rcpc2;
+        "rcpc2" -> rcpc2;
+        "crc32" -> crc32;
+        "aes" -> aes;
+        "pmull" -> pmull;
+        "sha1" -> sha1;
+        "sha2" -> sha2;
+        "sha256" -> sha2;
+        "sha3" -> sha3;
+        "sha512" -> sha512;
+        "sm3" -> sm3;
+        "sm4" -> sm4;
+        "sve" -> sve;
+        "sve2" -> sve2;
+        "svebf16" -> sve_bf16;
+        "svei8mm" -> sve_i8mm;
+        "svef32mm" -> f32mm;
+        "svef64mm" -> f64mm;
+        "f32mm" -> f32mm;
+        "f64mm" -> f64mm;
+        "sme" -> sme;
+        "sme2" -> sme2;
+        "sme2p1" -> sme2p1;
+        "smef64f64" -> sme_f64f64;
+        "sme_f64f64" -> sme_f64f64;
+        "smei16i64" -> sme_i16i64;
+        "sme_i16i64" -> sme_i16i64;
+        "smef16f16" -> sme_f16f16;
+        "sme_f16f16" -> sme_f16f16;
+        "smeb16b16" -> sme_b16b16;
+        "sme_b16b16" -> sme_b16b16;
+        "bti" -> bti;
+        "paca" -> paca;
+        "pacg" -> pacg;
+        "mte" -> mte;
+        "mte2" -> mte2;
+        "dit" -> dit;
+        "sb" -> sb;
+        "ssbs" -> ssbs;
+        "flagm" -> flagm;
+        "flagm2" -> flagm2;
+        "frint" -> frintts;
+        "frintts" -> frintts;
+        _ -> undefined
+    end;
+normalize_arm_feat(_) -> undefined.
+
+decode_linux_arm64_hwcap(Hw1, Hw2) ->
+    %% Verified against Linux kernel UAPI arch/arm64/include/uapi/asm/hwcap.h
+    Bits1 = [
+        {1, neon},
+        {3, aes},
+        {4, pmull},
+        {5, sha1},
+        {6, sha2},
+        {7, crc32},
+        {8, lse},
+        {9, fp16},
+        {10, fp16},
+        {13, jscvt},
+        {14, fcma},
+        {15, rcpc},
+        {17, sha3},
+        {18, sm3},
+        {19, sm4},
+        {20, dotprod},
+        {21, sha512},
+        {22, sve},
+        {23, fhm},
+        {24, dit},
+        {25, lse2},
+        {26, rcpc2},
+        {27, flagm},
+        {28, ssbs},
+        {29, sb},
+        {30, paca},
+        {31, pacg}
+    ],
+    Bits2 = [
+        {1, sve2},
+        {7, flagm2},
+        {8, frintts},
+        {9, sve_i8mm},
+        {10, f32mm},
+        {11, f64mm},
+        {12, sve_bf16},
+        {13, i8mm},
+        {14, bf16},
+        {17, bti},
+        {18, mte},
+        {23, sme},
+        {24, sme_i16i64},
+        {25, sme_f64f64},
+        {32, ebf16},
+        {37, sme2},
+        {38, sme2p1},
+        {41, sme_b16b16},
+        {42, sme_f16f16}
+    ],
+    F1 = [Name || {Bit, Name} <- Bits1, (Hw1 band (1 bsl Bit)) =/= 0],
+    F2 = [Name || {Bit, Name} <- Bits2, (Hw2 band (1 bsl Bit)) =/= 0],
+    F1 ++ F2.
+
+normalize_x86_feat(F) when is_atom(F) -> F;
+normalize_x86_feat(Bin) when is_binary(Bin) ->
+    case string:lowercase(binary_to_list(Bin)) of
+        "sse" -> sse;
+        "sse2" -> sse2;
+        "sse3" -> sse3;
+        "pni" -> sse3;
+        "ssse3" -> ssse3;
+        "sse4_1" -> sse4_1;
+        "sse4.1" -> sse4_1;
+        "sse4_2" -> sse4_2;
+        "sse4.2" -> sse4_2;
+        "cx16" -> cx16;
+        "cmpxchg16b" -> cx16;
+        "lahf" -> lahf_lm;
+        "lahf_lm" -> lahf_lm;
+        "movbe" -> movbe;
+        "xsave" -> xsave;
+        "osxsave" -> xsave;
+        "popcnt" -> popcnt;
+        "pclmulqdq" -> pclmulqdq;
+        "aes" -> aes;
+        "avx" -> avx;
+        "avx1.0" -> avx;
+        "avx2" -> avx2;
+        "fma" -> fma;
+        "f16c" -> f16c;
+        "bmi1" -> bmi1;
+        "bmi2" -> bmi2;
+        "lzcnt" -> lzcnt;
+        "abm" -> lzcnt;
+        "adx" -> adx;
+        "sha" -> sha;
+        "sha_ni" -> sha;
+        "rdrand" -> rdrand;
+        "rdseed" -> rdseed;
+        "avx512f" -> avx512f;
+        "avx512dq" -> avx512dq;
+        "avx512cd" -> avx512cd;
+        "avx512bw" -> avx512bw;
+        "avx512vl" -> avx512vl;
+        "avx512_vnni" -> avx512_vnni;
+        "avx512vnni" -> avx512_vnni;
+        "avx512_bf16" -> avx512_bf16;
+        "avx512bf16" -> avx512_bf16;
+        "avx512_fp16" -> avx512_fp16;
+        "avx512fp16" -> avx512_fp16;
+        "avx_vnni" -> avx_vnni;
+        "avxvnni" -> avx_vnni;
+        "avx10" -> avx10;
+        "amx_tile" -> amx_tile;
+        "amx_bf16" -> amx_bf16;
+        "amx_int8" -> amx_int8;
+        _ -> undefined
+    end;
+normalize_x86_feat(_) -> undefined.
+
+parse_riscv_isa(<<>>) ->
+    {[], []};
+parse_riscv_isa(Bin) ->
+    Lower = string:lowercase(binary_to_list(Bin)),
+    Rest =
+        case Lower of
+            "rv64" ++ R -> R;
+            "rv32" ++ R -> R;
+            R -> R
+        end,
+    Tokens = string:tokens(Rest, "_"),
+    {BaseChars, MultiExt} =
+        case Tokens of
+            [First | More] -> {First, More};
+            [] -> {"", []}
+        end,
+    BaseStd = lists:filtermap(
+        fun(C) ->
+            case C of
+                $i -> {true, rvi};
+                $m -> {true, rvm};
+                $a -> {true, rva};
+                $f -> {true, rvf};
+                $d -> {true, rvd};
+                $c -> {true, rvc};
+                $v -> {true, v1_0};
+                $b -> {true, rvb};
+                $h -> {true, rvh};
+                _ -> false
+            end
+        end,
+        BaseChars
+    ),
+    {StdMore, VendMore} = lists:foldl(
+        fun(Tok, {SAcc, VAcc}) ->
+            case Tok of
+                "xtheadvector" -> {SAcc, [<<"thead.vector071">> | VAcc]};
+                "xthead" ++ _ -> {SAcc, [list_to_binary("thead." ++ Tok) | VAcc]};
+                "xsmt" ++ _ -> {SAcc, [list_to_binary("spacemit." ++ Tok) | VAcc]};
+                "xsfv" ++ _ -> {SAcc, [list_to_binary("sifive." ++ Tok) | VAcc]};
+                "x" ++ _ -> {SAcc, [list_to_binary(Tok) | VAcc]};
+                "zba" -> {[zba | SAcc], VAcc};
+                "zbb" -> {[zbb | SAcc], VAcc};
+                "zbs" -> {[zbs | SAcc], VAcc};
+                "zfh" -> {[zfh | SAcc], VAcc};
+                "zfhmin" -> {[zfhmin | SAcc], VAcc};
+                "zvbb" -> {[zvbb | SAcc], VAcc};
+                "zvbc" -> {[zvbc | SAcc], VAcc};
+                "zvkn" -> {[zvkn | SAcc], VAcc};
+                "zvknha" -> {[zvknha | SAcc], VAcc};
+                "zicbom" -> {[zicbom | SAcc], VAcc};
+                "zicboz" -> {[zicboz | SAcc], VAcc};
+                "zicond" -> {[zicond | SAcc], VAcc};
+                _ -> {SAcc, VAcc}
+            end
+        end,
+        {[], []},
+        MultiExt
+    ),
+    {BaseStd ++ StdMore, VendMore}.
+
+infer_isa_profile(aarch64, Feats) ->
+    %% Cumulative checks ordered highest-first so SVE2+SME2 CPUs resolve to armv9.2-a.
+    match_feature_rules(Feats, [
+        {[neon, lse, fp16, dotprod, bf16, i8mm, sme2], <<"armv9.2-a">>},
+        {[neon, lse, fp16, dotprod, bf16, i8mm, bti, sve2], <<"armv9.0-a">>},
+        {[neon, lse, fp16, dotprod, bf16, i8mm], <<"armv8.6-a">>},
+        {[neon, lse, fp16, dotprod, fhm], <<"armv8.4-a">>},
+        {[neon, lse, fp16], <<"armv8.2-a">>},
+        {[neon], <<"armv8.0-a">>}
+    ]);
+infer_isa_profile(x86_64, Feats) ->
+    %% Cumulative x86-64 psABI levels.
+    V1 = [sse, sse2],
+    V2 = V1 ++ [cx16, lahf_lm, popcnt, sse3, ssse3, sse4_1, sse4_2],
+    V3 = V2 ++ [avx, avx2, bmi1, bmi2, f16c, fma, lzcnt, movbe, xsave],
+    V4 = V3 ++ [avx512f, avx512bw, avx512cd, avx512dq, avx512vl],
+    match_feature_rules(Feats, [
+        {V4, <<"x86-64-v4">>},
+        {V3, <<"x86-64-v3">>},
+        {V2, <<"x86-64-v2">>},
+        {V1, <<"x86-64">>}
+    ]);
+infer_isa_profile(riscv64, Feats) ->
+    Rva20 = [rvi, rvm, rva, rvf, rvd, rvc],
+    Rva22 = Rva20 ++ [zba, zbb, zbs],
+    Rva23 = Rva22 ++ [v1_0, zicond],
+    match_feature_rules(Feats, [
+        {Rva23, <<"rva23u64">>},
+        {Rva22, <<"rva22u64">>},
+        {Rva20, <<"rva20u64">>}
+    ]);
+infer_isa_profile(_, _) ->
+    undefined.
+
+match_feature_rules(_Feats, []) ->
+    undefined;
+match_feature_rules(Feats, [{Req, Profile} | Rest]) ->
+    case lists:all(fun(F) -> lists:member(F, Feats) end, Req) of
+        true -> Profile;
+        false -> match_feature_rules(Feats, Rest)
+    end.
+
+infer_vlen_bits(aarch64, Feats) ->
+    %% Do not assume 128-bit vector width when SVE is present and its VL is unknown.
+    case {lists:member(sve, Feats), lists:member(neon, Feats)} of
+        {true, _} -> undefined;
+        {false, true} -> 128;
+        _ -> undefined
+    end;
+infer_vlen_bits(x86_64, Feats) ->
+    match_feature_rules(Feats, [
+        {[avx512f], 512},
+        {[avx2], 256},
+        {[avx], 256},
+        {[sse2], 128}
+    ]);
+infer_vlen_bits(_, _) ->
+    undefined.
+
+%% ---------------- Topology Normalization ----------------
+
+build_topology(Raw, _ProcInfo, macos, Arch, Memory) ->
+    case maps:get(darwin_perf_levels, Raw, []) of
+        [] ->
+            build_beam_or_flat_topology(Raw);
+        PerfRaw ->
+            build_darwin_topology(Raw, PerfRaw, Arch, Memory)
+    end;
+build_topology(Raw, ProcInfo, linux, Arch, Memory) ->
+    case maps:get(linux_cpus, Raw, []) of
+        [] ->
+            build_beam_or_flat_topology(Raw);
+        LinuxCpus ->
+            build_linux_topology(Raw, LinuxCpus, ProcInfo, Arch, Memory)
+    end;
+build_topology(Raw, _ProcInfo, _Os, _Arch, _Memory) ->
+    build_beam_or_flat_topology(Raw).
+
+%% ---- macOS Topology (sysctl perflevels + IOKit per-CPU clusters) ----
+
+build_darwin_topology(Raw, PerfRaw0, _Arch, Memory) ->
+    PerfRaw = lists:sort(fun(A, B) -> maps:get(index, A, 0) =< maps:get(index, B, 0) end, PerfRaw0),
+    IokitCpus = lists:sort(
+        fun(A, B) -> maps:get(id, A, 0) =< maps:get(id, B, 0) end,
+        maps:get(darwin_iokit_cpus, Raw, [])
+    ),
+    TotalLogical = maps:get(logical_cpus, Raw, length(IokitCpus)),
+    TotalPhys = maps:get(physical_cores, Raw, TotalLogical),
+    Packages = max(1, maps:get(packages, Raw, 1)),
+    LineBytes = maps:get(cache_line_size, Memory, 128),
+
+    {Cpus, Clusters, PerfLevels, Caches0} =
+        case IokitCpus of
+            [_ | _] ->
+                reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes);
+            [] ->
+                synthesize_darwin_from_perflevels(PerfRaw, LineBytes)
+        end,
+    Caches = maybe_append_darwin_l3(Caches0, Raw, Cpus, LineBytes),
+
+    Dies = max(1, length(lists:usort([maps:get(die_id, C, 0) || C <- Cpus]))),
+    AffinityIds = [maps:get(id, C) || C <- Cpus, maps:get(schedulable, C, true)],
+    Topo = #{
+        is_hybrid => length(PerfLevels) > 1,
+        logical_cpus => max(TotalLogical, length(Cpus)),
+        physical_cores => max(1, TotalPhys),
+        packages => Packages,
+        dies => Dies,
+        perf_levels => PerfLevels,
+        clusters => Clusters,
+        caches => Caches,
+        clock_domains => [],
+        numa_nodes => [],
+        cpus => Cpus
+    },
+    {Topo, AffinityIds}.
+
+reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
+    %% Group IOKit CPUs by {die_id, cluster_id, cluster_type}
+    ClusterGroups0 = group_by(
+        fun(C) ->
+            {maps:get(die_id, C, 0), maps:get(cluster_id, C, 0), maps:get(cluster_type, C, <<"">>)}
+        end,
+        IokitCpus
+    ),
+    %% Map distinct cluster_types (e.g. "P" > "M" > "E") to sysctl perflevel ranks 0, 1, ...
+    DistinctTypes = lists:usort([CT || {{_, _, CT}, _} <- ClusterGroups0]),
+    SortedTypes = lists:sort(
+        fun(A, B) -> darwin_cluster_type_priority(A) >= darwin_cluster_type_priority(B) end,
+        DistinctTypes
+    ),
+    MaxRank = max(0, length(PerfRaw) - 1),
+    TypeToRank = maps:from_list([
+        {CT, min(Idx, MaxRank)}
+        || {CT, Idx} <- lists:zip(SortedTypes, lists:seq(0, length(SortedTypes) - 1))
+    ]),
+    PerfByRank = maps:from_list(lists:zip(lists:seq(0, MaxRank), PerfRaw)),
+
+    %% Build clusters sorted fastest-first by {perf_level_rank, die_id, raw_cluster_id}
+    %% and assign dense cluster IDs 0..N-1.
+    RawClusters = lists:map(
+        fun({{DieId, ClId, CType}, Members}) ->
+            Rank = maps:get(CType, TypeToRank, 0),
+            CpuIds = lists:sort([maps:get(id, M) || M <- Members]),
+            {Rank, DieId, ClId, #{
+                package_id => 0,
+                die_id => DieId,
+                perf_level_rank => Rank,
+                cluster_type => empty_to_undef(CType),
+                cpu_ids => CpuIds,
+                shared_cache_ids => [],
+                source => iokit
+            }}
+        end,
+        ClusterGroups0
+    ),
+    SortedRaw = lists:sort(
+        fun({R1, D1, C1, _}, {R2, D2, C2, _}) -> {R1, D1, C1} =< {R2, D2, C2} end,
+        RawClusters
+    ),
+    {SortedClusters0, CpuToDenseCluster} = lists:foldl(
+        fun({_, _, _, Cl0}, {CAcc, MAcc}) ->
+            DenseId = length(CAcc),
+            Cl = Cl0#{id => DenseId},
+            MAcc2 = lists:foldl(fun(CpuId, A) -> A#{CpuId => DenseId} end, MAcc, maps:get(cpu_ids, Cl)),
+            {CAcc ++ [Cl], MAcc2}
+        end,
+        {[], #{}},
+        SortedRaw
+    ),
+
+    %% Build shared L2 caches per cluster using sysctl perflevel sizes
+    {Caches, SortedClusters} = build_darwin_caches(SortedClusters0, PerfByRank, LineBytes),
+
+    %% Build PerfLevels
+    PerfLevels = lists:map(
+        fun({Rank, PM}) ->
+            Name = empty_to_undef(maps:get(name, PM, undefined)),
+            TierCpuIds = lists:sort(lists:flatmap(
+                fun(Cl) ->
+                    case maps:get(perf_level_rank, Cl) of
+                        Rank -> maps:get(cpu_ids, Cl);
+                        _ -> []
+                    end
+                end,
+                SortedClusters
+            )),
+            Role = classify_darwin_role(Name, Rank, length(PerfRaw)),
+            #{
+                rank => Rank,
+                name => Name,
+                role => Role,
+                microarch => undefined,
+                capacity => undefined,
+                max_freq_khz => undefined,
+                physical_cores => maps:get(physical_cores, PM, length(TierCpuIds)),
+                logical_cpus => maps:get(logical_cpus, PM, length(TierCpuIds)),
+                cpu_ids => TierCpuIds,
+                l1i_bytes => maps:get(l1i_bytes, PM, undefined),
+                l1d_bytes => maps:get(l1d_bytes, PM, undefined),
+                l2_bytes => maps:get(l2_bytes, PM, undefined),
+                cpus_per_l2 => maps:get(cpus_per_l2, PM, undefined)
+            }
+        end,
+        lists:zip(lists:seq(0, length(PerfRaw) - 1), PerfRaw)
+    ),
+
+    %% Normalize per-CPU entries
+    Cpus = lists:map(
+        fun(M) ->
+            Id = maps:get(id, M),
+            CType = maps:get(cluster_type, M, <<"">>),
+            Rank = maps:get(CType, TypeToRank, 0),
+            #{
+                id => Id,
+                online => maps:get(online, M, true),
+                schedulable => maps:get(schedulable, M, true),
+                package_id => 0,
+                die_id => maps:get(die_id, M, 0),
+                cluster_id => maps:get(Id, CpuToDenseCluster, 0),
+                core_id => Id,
+                numa_node => undefined,
+                perf_level_rank => Rank,
+                capacity => undefined,
+                microarch => undefined,
+                min_freq_khz => undefined,
+                max_freq_khz => undefined,
+                clock_domain_id => undefined
+            }
+        end,
+        IokitCpus
+    ),
+    {Cpus, SortedClusters, PerfLevels, Caches}.
+
+synthesize_darwin_from_perflevels(PerfRaw, LineBytes) ->
+    {CpusRev, ClsRev, PLevelsRev, _NextCpu, _NextCl} = lists:foldl(
+        fun({Rank, PM}, {CpuAcc, ClAcc, PlAcc, NextCpu, NextCl}) ->
+            NLog = max(1, maps:get(logical_cpus, PM, maps:get(physical_cores, PM, 1))),
+            NPhys = max(1, maps:get(physical_cores, PM, NLog)),
+            CpusPerL2 = max(1, maps:get(cpus_per_l2, PM, NLog)),
+            Name = empty_to_undef(maps:get(name, PM, undefined)),
+            Role = classify_darwin_role(Name, Rank, length(PerfRaw)),
+            Ids = lists:seq(NextCpu, NextCpu + NLog - 1),
+            Chunks = chunk_list(Ids, CpusPerL2),
+            {NewCls, NextCl2} = lists:mapfoldl(
+                fun(ChunkIds, ClId) ->
+                    Cl = #{
+                        id => ClId,
+                        package_id => 0,
+                        die_id => 0,
+                        perf_level_rank => Rank,
+                        cluster_type => undefined,
+                        cpu_ids => ChunkIds,
+                        shared_cache_ids => [],
+                        source => perf_level
+                    },
+                    {Cl, ClId + 1}
+                end,
+                NextCl,
+                Chunks
+            ),
+            NewCpus = lists:flatmap(
+                fun(Cl) ->
+                    ClId = maps:get(id, Cl),
+                    [
+                        #{
+                            id => Id,
+                            online => true,
+                            schedulable => true,
+                            package_id => 0,
+                            die_id => 0,
+                            cluster_id => ClId,
+                            core_id => Id,
+                            numa_node => undefined,
+                            perf_level_rank => Rank,
+                            capacity => undefined,
+                            microarch => undefined,
+                            min_freq_khz => undefined,
+                            max_freq_khz => undefined,
+                            clock_domain_id => undefined
+                        }
+                        || Id <- maps:get(cpu_ids, Cl)
+                    ]
+                end,
+                NewCls
+            ),
+            Pl = #{
+                rank => Rank,
+                name => Name,
+                role => Role,
+                microarch => undefined,
+                capacity => undefined,
+                max_freq_khz => undefined,
+                physical_cores => NPhys,
+                logical_cpus => NLog,
+                cpu_ids => Ids,
+                l1i_bytes => maps:get(l1i_bytes, PM, undefined),
+                l1d_bytes => maps:get(l1d_bytes, PM, undefined),
+                l2_bytes => maps:get(l2_bytes, PM, undefined),
+                cpus_per_l2 => maps:get(cpus_per_l2, PM, undefined)
+            },
+            {lists:reverse(NewCpus) ++ CpuAcc, lists:reverse(NewCls) ++ ClAcc, [Pl | PlAcc], NextCpu + NLog, NextCl2}
+        end,
+        {[], [], [], 0, 0},
+        lists:zip(lists:seq(0, length(PerfRaw) - 1), PerfRaw)
+    ),
+    PerfByRank = maps:from_list(lists:zip(lists:seq(0, length(PerfRaw) - 1), PerfRaw)),
+    {Caches, Clusters} = build_darwin_caches(lists:reverse(ClsRev), PerfByRank, LineBytes),
+    {lists:reverse(CpusRev), Clusters, lists:reverse(PLevelsRev), Caches}.
+
+build_darwin_caches(Clusters, PerfByRank, LineBytes) ->
+    {CachesRev, UpdatedClusters, _NextId} = lists:foldl(
+        fun(Cl, {CAcc, ClAcc, NextId}) ->
+            Rank = maps:get(perf_level_rank, Cl),
+            PM = maps:get(Rank, PerfByRank, #{}),
+            CpuIds = maps:get(cpu_ids, Cl),
+            case maps:get(l2_bytes, PM, undefined) of
+                L2 when is_integer(L2), L2 > 0 ->
+                    L2Cache = #{
+                        id => NextId,
+                        level => 2,
+                        type => unified,
+                        size_bytes => L2,
+                        line_size_bytes => LineBytes,
+                        shared_cpu_ids => CpuIds
+                    },
+                    Cl2 = Cl#{shared_cache_ids => [NextId]},
+                    {[L2Cache | CAcc], ClAcc ++ [Cl2], NextId + 1};
+                _ ->
+                    {CAcc, ClAcc ++ [Cl], NextId}
+            end
+        end,
+        {[], [], 0},
+        Clusters
+    ),
+    {lists:reverse(CachesRev), UpdatedClusters}.
+
+maybe_append_darwin_l3(Caches, Raw, Cpus, LineBytes) ->
+    case maps:get(l3_bytes, Raw, undefined) of
+        L3 when is_integer(L3), L3 > 0 ->
+            CpuIds = [maps:get(id, C) || C <- Cpus],
+            L3Cache = #{
+                id => length(Caches),
+                level => 3,
+                type => unified,
+                size_bytes => L3,
+                line_size_bytes => LineBytes,
+                shared_cpu_ids => CpuIds
+            },
+            Caches ++ [L3Cache];
+        _ ->
+            Caches
+    end.
+
+darwin_cluster_type_priority(<<"S">>) -> 40;
+darwin_cluster_type_priority(<<"P">>) -> 30;
+darwin_cluster_type_priority(<<"M">>) -> 20;
+darwin_cluster_type_priority(<<"E">>) -> 10;
+darwin_cluster_type_priority(_) -> 0.
+
+classify_darwin_role(_Name, _Rank, Count) when Count =< 1 ->
+    homogeneous;
+classify_darwin_role(undefined, 0, _Count) ->
+    performance;
+classify_darwin_role(undefined, _Rank, _Count) ->
+    efficiency;
+classify_darwin_role(Name, Rank, _Count) when is_binary(Name) ->
+    Lower = string:lowercase(binary_to_list(Name)),
+    if
+        Lower =:= "super" orelse Lower =:= "prime" -> super;
+        Lower =:= "performance" -> performance;
+        Lower =:= "efficiency" -> efficiency;
+        Rank =:= 0 -> performance;
+        true -> efficiency
+    end.
+
+%% ---- Linux Topology (sysfs + EAS capacity + MIDR + DVFS + Cache + NUMA) ----
+
+build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
+    LinuxCpus = lists:sort(fun(A, B) -> maps:get(id, A, 0) =< maps:get(id, B, 0) end, LinuxCpus0),
+    IntelCoreSet = sets:from_list(maps:get(intel_core_cpu_ids, Raw, [])),
+    IntelAtomSet = sets:from_list(maps:get(intel_atom_cpu_ids, Raw, [])),
+    ProcPerCpu = maps:get(per_cpu, ProcInfo, #{}),
+    NumaNodes = maps:get(numa_nodes, Raw, []),
+    CpuToNuma = build_cpu_to_numa(NumaNodes),
+
+    %% Enrich each CPU with microarch & core_type hint
+    Enriched = lists:map(
+        fun(C) ->
+            Id = maps:get(id, C),
+            PInfo = maps:get(Id, ProcPerCpu, #{}),
+            Midr = maps:get(midr, C, maps:get(midr, PInfo, undefined)),
+            {Microarch, CoreHint} = infer_linux_microarch(Arch, Id, Midr, IntelCoreSet, IntelAtomSet),
+            C1 = C#{
+                microarch => Microarch,
+                core_hint => CoreHint,
+                numa_node => maps:get(Id, CpuToNuma, undefined)
+            },
+            case Midr of
+                M when is_integer(M), M > 0 -> C1#{midr => M};
+                _ -> C1
+            end
+        end,
+        LinuxCpus
+    ),
+
+    %% Exclude offline CPUs from tier ranking, clusters, and active logical/physical counts
+    OnlineEnriched =
+        case [C || C <- Enriched, maps:get(online, C, true)] of
+            [] -> Enriched;
+            Act -> Act
+        end,
+
+    %% Deduplicate caches across online CPUs
+    Caches = deduplicate_linux_caches(OnlineEnriched),
+
+    %% Build DVFS clock domains from related_cpus
+    {ClockDomains, CpuToClockDom} = build_clock_domains(OnlineEnriched),
+
+    %% Build performance tiers ranked fastest-first (immune to per-core boost jitter)
+    {PerfLevels, CpuToRank} = build_linux_perf_levels(OnlineEnriched, Caches, ClockDomains, CpuToClockDom, Arch),
+
+    %% Build hardware clusters (sysfs cluster_id -> DVFS -> perf_level)
+    {Clusters, CpuToClusterId} = build_linux_clusters(OnlineEnriched, Caches, ClockDomains, CpuToClockDom, CpuToRank),
+
+    %% Assign dense per-package physical core IDs so ARM64 DT per-cluster core_id restarts never collide
+    CpuToCoreId = assign_linux_physical_core_ids(OnlineEnriched),
+
+    %% Final per-CPU list
+    Cpus = lists:map(
+        fun(C) ->
+            Id = maps:get(id, C),
+            IsOnline = maps:get(online, C, true),
+            Base = #{
+                id => Id,
+                online => IsOnline,
+                schedulable => IsOnline andalso maps:get(schedulable, C, true),
+                package_id => maps:get(package_id, C, 0),
+                die_id => maps:get(die_id, C, 0),
+                cluster_id => maps:get(Id, CpuToClusterId, 0),
+                core_id => maps:get(Id, CpuToCoreId, maps:get(core_id, C, Id)),
+                numa_node => maps:get(numa_node, C, undefined),
+                perf_level_rank => maps:get(Id, CpuToRank, 0),
+                capacity => maps:get(capacity, C, undefined),
+                microarch => maps:get(microarch, C, undefined),
+                min_freq_khz => maps:get(min_freq_khz, C, undefined),
+                max_freq_khz => maps:get(max_freq_khz, C, undefined),
+                clock_domain_id => maps:get(Id, CpuToClockDom, undefined)
+            },
+            case maps:get(midr, C, undefined) of
+                M when is_integer(M), M > 0 -> Base#{midr => M};
+                _ -> Base
+            end
+        end,
+        Enriched
+    ),
+
+    OnlineIdsSet = sets:from_list([maps:get(id, C) || C <- OnlineEnriched]),
+    PhysCores = count_linux_physical_cores(OnlineEnriched),
+    Packages = max(1, length(lists:usort([maps:get(package_id, C, 0) || C <- OnlineEnriched]))),
+    Dies = max(1, length(lists:usort([{maps:get(package_id, C, 0), maps:get(die_id, C, 0)} || C <- OnlineEnriched]))),
+    AffinityIds0 =
+        case maps:get(affinity_cpu_ids, Raw, []) of
+            [] -> [maps:get(id, C) || C <- OnlineEnriched, maps:get(schedulable, C, true)];
+            List -> [Id || Id <- lists:usort(List), sets:is_element(Id, OnlineIdsSet)]
+        end,
+    AffinityIds =
+        case maps:get(cgroup_cpuset, Raw, []) of
+            [_ | _] = Cpuset ->
+                CpusetSet = sets:from_list(Cpuset),
+                [Id || Id <- AffinityIds0, sets:is_element(Id, CpusetSet)];
+            _ ->
+                AffinityIds0
+        end,
+    AffinitySetFinal = sets:from_list(AffinityIds),
+    CpusFinal = [C#{schedulable => maps:get(online, C, true) andalso sets:is_element(maps:get(id, C), AffinitySetFinal)} || C <- Cpus],
+
+    Topo = #{
+        is_hybrid => length(PerfLevels) > 1,
+        logical_cpus => length(OnlineEnriched),
+        physical_cores => PhysCores,
+        packages => Packages,
+        dies => Dies,
+        perf_levels => PerfLevels,
+        clusters => Clusters,
+        caches => Caches,
+        clock_domains => ClockDomains,
+        numa_nodes => NumaNodes,
+        cpus => CpusFinal
+    },
+    {Topo, AffinityIds}.
+
+infer_linux_microarch(aarch64, _Id, Midr, _CoreSet, _AtomSet) when is_integer(Midr), Midr > 0 ->
+    {decode_midr(Midr), arm};
+infer_linux_microarch(x86_64, Id, _Midr, CoreSet, AtomSet) ->
+    case {sets:is_element(Id, CoreSet), sets:is_element(Id, AtomSet)} of
+        {true, _} -> {undefined, p_core};
+        {_, true} -> {undefined, e_core};
+        _ -> {undefined, unknown}
+    end;
+infer_linux_microarch(_, _, _, _, _) ->
+    {undefined, unknown}.
+
+build_cpu_to_numa(NumaNodes) ->
+    lists:foldl(
+        fun(Node, Acc) ->
+            NId = maps:get(id, Node, 0),
+            lists:foldl(
+                fun(CpuId, A2) -> A2#{CpuId => NId} end,
+                Acc,
+                maps:get(cpu_ids, Node, [])
+            )
+        end,
+        #{},
+        NumaNodes
+    ).
+
+deduplicate_linux_caches(Cpus) ->
+    RawCaches = lists:flatmap(
+        fun(C) ->
+            Id = maps:get(id, C),
+            lists:map(
+                fun(CI) ->
+                    Lvl = maps:get(level, CI, 0),
+                    Type = parse_cache_type(maps:get(type, CI, <<"Unified">>)),
+                    Shared =
+                        case maps:get(shared_cpu_ids, CI, []) of
+                            [] -> [Id];
+                            List -> lists:usort(List)
+                        end,
+                    Size = parse_size_bytes(maps:get(size_str, CI, undefined)),
+                    Line = maps:get(line_size_bytes, CI, undefined),
+                    {{Lvl, Type, Shared}, #{
+                        level => Lvl,
+                        type => Type,
+                        size_bytes => Size,
+                        line_size_bytes => Line,
+                        shared_cpu_ids => Shared
+                    }}
+                end,
+                maps:get(caches, C, [])
+            )
+        end,
+        Cpus
+    ),
+    UniqueMap = lists:foldl(
+        fun({Key, Val}, Acc) ->
+            case maps:is_key(Key, Acc) of
+                true -> Acc;
+                false -> Acc#{Key => Val}
+            end
+        end,
+        #{},
+        RawCaches
+    ),
+    Sorted = lists:sort(
+        fun({{L1, T1, S1}, _}, {{L2, T2, S2}, _}) -> {L1, T1, S1} =< {L2, T2, S2} end,
+        maps:to_list(UniqueMap)
+    ),
+    {Caches, _} = lists:mapfoldl(
+        fun({_Key, Val}, Idx) -> {Val#{id => Idx}, Idx + 1} end,
+        0,
+        Sorted
+    ),
+    Caches.
+
+parse_cache_type(<<"Instruction">>) -> instruction;
+parse_cache_type(<<"Data">>) -> data;
+parse_cache_type(<<"Unified">>) -> unified;
+parse_cache_type(_) -> unified.
+
+build_clock_domains(Cpus) ->
+    Groups0 = group_by(
+        fun(C) ->
+            case maps:get(related_cpus, C, []) of
+                [] -> undefined;
+                Rel -> lists:usort(Rel)
+            end
+        end,
+        Cpus
+    ),
+    ValidGroups = [{Ids, Members} || {Ids, Members} <- Groups0, is_list(Ids), Ids =/= []],
+    Sorted = lists:sort(fun({A, _}, {B, _}) -> A =< B end, ValidGroups),
+    {Domains, CpuMap} = lists:foldl(
+        fun({Ids, Members}, {DAcc, MAcc}) ->
+            DomId = length(DAcc),
+            MaxF = max_defined([maps:get(max_freq_khz, M, undefined) || M <- Members]),
+            MinF = min_defined([maps:get(min_freq_khz, M, undefined) || M <- Members]),
+            Dom = #{
+                id => DomId,
+                cpu_ids => Ids,
+                min_freq_khz => MinF,
+                max_freq_khz => MaxF
+            },
+            MAcc2 = lists:foldl(fun(CpuId, A) -> A#{CpuId => DomId} end, MAcc, Ids),
+            {DAcc ++ [Dom], MAcc2}
+        end,
+        {[], #{}},
+        Sorted
+    ),
+    {Domains, CpuMap}.
+
+build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
+    %% Avoid splitting homogeneous CPUs on per-core boost jitter (Intel Turbo Boost Max 3.0 /
+    %% AMD preferred-core CPPC) or a single offline SMT sibling. Group by architectural signals:
+    %% - x86_64: {core_hint, microarch, l2_size, l3_size}
+    %% - ARM/other with EAS capacity: {capacity, microarch, core_hint}
+    %% - ARM/other without EAS capacity: {microarch, core_hint, l2_size, clock_domain_max_freq}
+    HasAnyCapacity = lists:any(fun(C) -> maps:get(capacity, C, undefined) =/= undefined end, Cpus),
+    DomMaxByDomId = maps:from_list([
+        {maps:get(id, D), maps:get(max_freq_khz, D, undefined)}
+        || D <- ClockDomains
+    ]),
+    Groups0 = group_by(
+        fun(C) ->
+            Id = maps:get(id, C),
+            Hint = maps:get(core_hint, C, unknown),
+            Microarch = maps:get(microarch, C, undefined),
+            {_L1I, _L1D, L2Sz, _L2Share} = extract_tier_caches([Id], Caches),
+            L3Sz = extract_cpu_l3_size(Id, Caches),
+            case {Arch, HasAnyCapacity} of
+                {x86_64, false} ->
+                    {Hint, Microarch, L2Sz, L3Sz};
+                {_, true} ->
+                    {maps:get(capacity, C, undefined), Microarch, Hint};
+                _ ->
+                    DomId = maps:get(Id, CpuToClockDom, undefined),
+                    DomMax = maps:get(DomId, DomMaxByDomId, undefined),
+                    {Microarch, Hint, L2Sz, DomMax}
+            end
+        end,
+        Cpus
+    ),
+    %% Rank groups fastest-first using group-level capacity, max frequency, CPPC perf, and hint.
+    Annotated = lists:map(
+        fun({_GroupKey, Members}) ->
+            Cap = max_defined([maps:get(capacity, M, undefined) || M <- Members]),
+            Freq = max_defined([maps:get(max_freq_khz, M, undefined) || M <- Members]),
+            Cppc = max_defined([maps:get(cppc_highest_perf, M, undefined) || M <- Members]),
+            Microarch = first_defined([maps:get(microarch, M, undefined) || M <- Members]),
+            Hint = maps:get(core_hint, hd(Members), unknown),
+            SortKey = {undef_zero(Cap), undef_zero(Freq), undef_zero(Cppc), hint_priority(Hint), length(Members)},
+            {SortKey, #{capacity => Cap, max_freq_khz => Freq, microarch => Microarch, core_hint => Hint}, Members}
+        end,
+        Groups0
+    ),
+    RankedGroups = lists:sort(fun({KA, _, _}, {KB, _, _}) -> KA >= KB end, Annotated),
+    NumTiers = length(RankedGroups),
+    {Levels, CpuToRank} = lists:foldl(
+        fun({_Key, #{capacity := Cap, max_freq_khz := Freq, microarch := Microarch, core_hint := Hint}, Members}, {LAcc, MAcc}) ->
+            Rank = length(LAcc),
+            CpuIds = lists:sort([maps:get(id, M) || M <- Members]),
+            PhysCores = count_linux_physical_cores(Members),
+            Role = classify_linux_role(Rank, NumTiers, Cap, Hint),
+            {L1I, L1D, L2, CpusPerL2} = extract_tier_caches(CpuIds, Caches),
+            Pl = #{
+                rank => Rank,
+                name => undefined,
+                role => Role,
+                microarch => Microarch,
+                capacity => Cap,
+                max_freq_khz => Freq,
+                physical_cores => PhysCores,
+                logical_cpus => length(CpuIds),
+                cpu_ids => CpuIds,
+                l1i_bytes => L1I,
+                l1d_bytes => L1D,
+                l2_bytes => L2,
+                cpus_per_l2 => CpusPerL2
+            },
+            MAcc2 = lists:foldl(fun(Id, A) -> A#{Id => Rank} end, MAcc, CpuIds),
+            {LAcc ++ [Pl], MAcc2}
+        end,
+        {[], #{}},
+        RankedGroups
+    ),
+    {Levels, CpuToRank}.
+
+hint_priority(p_core) -> 3;
+hint_priority(arm) -> 2;
+hint_priority(unknown) -> 1;
+hint_priority(e_core) -> 0.
+
+classify_linux_role(_Rank, 1, _Cap, _Hint) -> homogeneous;
+classify_linux_role(_Rank, _N, _Cap, p_core) -> performance;
+classify_linux_role(_Rank, _N, _Cap, e_core) -> efficiency;
+classify_linux_role(0, N, _Cap, _Hint) when N >= 3 -> super;
+classify_linux_role(0, 2, _Cap, _Hint) -> performance;
+classify_linux_role(Rank, N, _Cap, _Hint) when Rank =:= N - 1 -> efficiency;
+classify_linux_role(_, _, _, _) -> performance.
+
+extract_tier_caches([], _Caches) ->
+    {undefined, undefined, undefined, undefined};
+extract_tier_caches([SampleCpu | _], Caches) ->
+    ForCpu = [C || C <- Caches, lists:member(SampleCpu, maps:get(shared_cpu_ids, C, []))],
+    L1I = first_defined([maps:get(size_bytes, C, undefined) || C <- ForCpu, maps:get(level, C) =:= 1, maps:get(type, C) =:= instruction]),
+    L1D = first_defined([maps:get(size_bytes, C, undefined) || C <- ForCpu, maps:get(level, C) =:= 1, maps:get(type, C) =:= data]),
+    L2Entries = [C || C <- ForCpu, maps:get(level, C) =:= 2],
+    {L2Size, CpusPerL2} =
+        case L2Entries of
+            [L2C | _] -> {maps:get(size_bytes, L2C, undefined), length(maps:get(shared_cpu_ids, L2C, []))};
+            [] -> {undefined, undefined}
+        end,
+    {L1I, L1D, L2Size, CpusPerL2}.
+
+extract_cpu_l3_size(CpuId, Caches) ->
+    first_defined([
+        maps:get(size_bytes, C, undefined)
+        || C <- Caches,
+           maps:get(level, C) =:= 3,
+           lists:member(CpuId, maps:get(shared_cpu_ids, C, []))
+    ]).
+
+build_linux_clusters(Cpus, Caches, ClockDomains, CpuToClockDom, CpuToRank) ->
+    %% Select the sharpest non-trivial grouping source:
+    %% 1) sysfs topology cluster_id when it partitions CPUs at least as finely as perf tiers
+    %% 2) sysfs cpufreq related_cpus when DVFS domains split heterogeneous clusters (e.g. ACPI cluster_id=-1 or shared-DSU SoCs)
+    %% 3) sysfs topology cluster_id (single cluster)
+    %% 4) perf_level fallback
+    NumCpus = length(Cpus),
+    TopoGroups = group_by(
+        fun(C) ->
+            case maps:get(cluster_id, C, undefined) of
+                ClId when is_integer(ClId), ClId >= 0 -> {maps:get(package_id, C, 0), maps:get(die_id, C, 0), ClId};
+                _ -> undefined
+            end
+        end,
+        Cpus
+    ),
+    ValidTopoGroups = [G || {K, _} = G <- TopoGroups, K =/= undefined],
+    AllHaveTopoCluster = length(lists:flatmap(fun({_, Ms}) -> Ms end, ValidTopoGroups)) =:= NumCpus,
+    TopoSplitsHetero = length(ValidTopoGroups) >= length(lists:usort(maps:values(CpuToRank))),
+
+    {Source, RawGroups} =
+        if
+            AllHaveTopoCluster andalso length(ValidTopoGroups) > 1 andalso TopoSplitsHetero ->
+                {sysfs_topology, [
+                    {maps:get(package_id, hd(Ms), 0), maps:get(die_id, hd(Ms), 0), ClId, Ms}
+                    || {{_, _, ClId}, Ms} <- ValidTopoGroups
+                ]};
+            length(ClockDomains) > 1 ->
+                DomGroups = group_by(fun(C) -> maps:get(maps:get(id, C), CpuToClockDom, 0) end, Cpus),
+                {sysfs_cpufreq, [
+                    {maps:get(package_id, hd(Ms), 0), maps:get(die_id, hd(Ms), 0), DomId, Ms}
+                    || {DomId, Ms} <- DomGroups
+                ]};
+            AllHaveTopoCluster andalso ValidTopoGroups =/= [] ->
+                {sysfs_topology, [
+                    {maps:get(package_id, hd(Ms), 0), maps:get(die_id, hd(Ms), 0), ClId, Ms}
+                    || {{_, _, ClId}, Ms} <- ValidTopoGroups
+                ]};
+            true ->
+                TierGroups = group_by(
+                    fun(C) -> {maps:get(package_id, C, 0), maps:get(die_id, C, 0), maps:get(maps:get(id, C), CpuToRank, 0)} end,
+                    Cpus
+                ),
+                {perf_level, [
+                    {Pkg, Die, Rank, Ms}
+                    || {{Pkg, Die, Rank}, Ms} <- TierGroups
+                ]}
+        end,
+
+    %% Sort clusters fastest-first by perf_level_rank, then package/die/first cpu_id
+    Prepared = lists:map(
+        fun({Pkg, Die, _OrigId, Members}) ->
+            CpuIds = lists:sort([maps:get(id, M) || M <- Members]),
+            Ranks = lists:usort([maps:get(maps:get(id, M), CpuToRank, 0) || M <- Members]),
+            MinRank = hd(Ranks),
+            SharedCacheIds = [
+                maps:get(id, Ca)
+                || Ca <- Caches,
+                   maps:get(level, Ca) >= 2,
+                   is_subset(CpuIds, maps:get(shared_cpu_ids, Ca, []))
+            ],
+            ClkId = maps:get(hd(CpuIds), CpuToClockDom, undefined),
+            {MinRank, Pkg, Die, hd(CpuIds), #{
+                package_id => Pkg,
+                die_id => Die,
+                perf_level_rank => MinRank,
+                cluster_type => undefined,
+                cpu_ids => CpuIds,
+                shared_cache_ids => SharedCacheIds,
+                clock_domain_id => ClkId,
+                source => Source
+            }}
+        end,
+        RawGroups
+    ),
+    Sorted = lists:sort(
+        fun({R1, P1, D1, Id1, _}, {R2, P2, D2, Id2, _}) ->
+            {R1, P1, D1, Id1} =< {R2, P2, D2, Id2}
+        end,
+        Prepared
+    ),
+    {Clusters, CpuToCl} = lists:foldl(
+        fun({_, _, _, _, Cl0}, {CAcc, MAcc}) ->
+            ClId = length(CAcc),
+            Cl = Cl0#{id => ClId},
+            MAcc2 = lists:foldl(fun(CpuId, A) -> A#{CpuId => ClId} end, MAcc, maps:get(cpu_ids, Cl)),
+            {CAcc ++ [Cl], MAcc2}
+        end,
+        {[], #{}},
+        Sorted
+    ),
+    {Clusters, CpuToCl}.
+
+linux_core_identity_key(C) ->
+    Pkg = maps:get(package_id, C, 0),
+    case maps:get(thread_siblings, C, []) of
+        [_ | _] = Sibs ->
+            {Pkg, lists:min(Sibs)};
+        [] ->
+            {Pkg, maps:get(die_id, C, 0), maps:get(cluster_id, C, 0), maps:get(core_id, C, maps:get(id, C))}
+    end.
+
+assign_linux_physical_core_ids(Cpus) ->
+    ByPkg = group_by(fun(C) -> maps:get(package_id, C, 0) end, Cpus),
+    lists:foldl(
+        fun({_Pkg, Members}, Acc) ->
+            CoreGroups = group_by(fun linux_core_identity_key/1, Members),
+            SortedGroups = lists:sort(
+                fun({_, MsA}, {_, MsB}) ->
+                    lists:min([maps:get(id, M) || M <- MsA]) =< lists:min([maps:get(id, M) || M <- MsB])
+                end,
+                CoreGroups
+            ),
+            {Acc2, _} = lists:foldl(
+                fun({_Key, Ms}, {M0, CoreIdx}) ->
+                    M1 = lists:foldl(fun(C, A) -> A#{maps:get(id, C) => CoreIdx} end, M0, Ms),
+                    {M1, CoreIdx + 1}
+                end,
+                {Acc, 0},
+                SortedGroups
+            ),
+            Acc2
+        end,
+        #{},
+        ByPkg
+    ).
+
+count_linux_physical_cores(Cpus) ->
+    Keys = lists:usort([linux_core_identity_key(C) || C <- Cpus]),
+    max(1, length(Keys)).
+
+%% ---- BEAM / Wasm Fallback Topology ----
+
+build_beam_or_flat_topology(Raw) ->
+    BeamCpus0 =
+        case maps:get(beam_cpus, Raw, []) of
+            [_ | _] = List ->
+                List;
+            [] ->
+                Count =
+                    case maps:get(logical_cpus, Raw, 0) of
+                        N when is_integer(N), N > 0 ->
+                            N;
+                        _ ->
+                            {ok, Fallback} = silico_cpu_beam:probe_raw(),
+                            maps:get(logical_cpus, Fallback, 1)
+                    end,
+                [
+                    #{id => Id, online => true, schedulable => true, package_id => 0, core_id => Id}
+                    || Id <- lists:seq(0, max(0, Count - 1))
+                ]
+        end,
+    PkgIds = lists:usort([maps:get(package_id, C, 0) || C <- BeamCpus0]),
+    PkgToClusterId = maps:from_list(lists:zip(PkgIds, lists:seq(0, length(PkgIds) - 1))),
+    Cpus = lists:map(
+        fun(C) ->
+            Id = maps:get(id, C, 0),
+            PkgId = maps:get(package_id, C, 0),
+            #{
+                id => Id,
+                online => maps:get(online, C, true),
+                schedulable => maps:get(schedulable, C, true),
+                package_id => PkgId,
+                die_id => 0,
+                cluster_id => maps:get(PkgId, PkgToClusterId, 0),
+                core_id => maps:get(core_id, C, Id),
+                numa_node => maps:get(numa_node, C, undefined),
+                perf_level_rank => 0,
+                capacity => undefined,
+                microarch => undefined,
+                min_freq_khz => undefined,
+                max_freq_khz => undefined,
+                clock_domain_id => undefined
+            }
+        end,
+        BeamCpus0
+    ),
+    CpuIds = [maps:get(id, C) || C <- Cpus],
+    PhysCores = maps:get(physical_cores, Raw, max(1, length(Cpus))),
+    PerfLevel = #{
+        rank => 0,
+        name => undefined,
+        role => homogeneous,
+        microarch => undefined,
+        capacity => undefined,
+        max_freq_khz => undefined,
+        physical_cores => PhysCores,
+        logical_cpus => length(Cpus),
+        cpu_ids => CpuIds,
+        l1i_bytes => maps:get(l1i_bytes, Raw, undefined),
+        l1d_bytes => maps:get(l1d_bytes, Raw, undefined),
+        l2_bytes => maps:get(l2_bytes, Raw, undefined),
+        cpus_per_l2 => undefined
+    },
+    Clusters = lists:map(
+        fun(PkgId) ->
+            ClId = maps:get(PkgId, PkgToClusterId, 0),
+            PkgCpuIds = lists:sort([maps:get(id, C) || C <- Cpus, maps:get(package_id, C, 0) =:= PkgId]),
+            #{
+                id => ClId,
+                package_id => PkgId,
+                die_id => 0,
+                perf_level_rank => 0,
+                cluster_type => undefined,
+                cpu_ids => PkgCpuIds,
+                shared_cache_ids => [],
+                clock_domain_id => undefined,
+                source => beam_fallback
+            }
+        end,
+        PkgIds
+    ),
+    Caches = maybe_append_darwin_l3([], Raw, Cpus, maps:get(cache_line_size, Raw, undefined)),
+    AffinityIds = maps:get(affinity_cpu_ids, Raw, CpuIds),
+    Topo = #{
+        is_hybrid => false,
+        logical_cpus => length(Cpus),
+        physical_cores => PhysCores,
+        packages => max(1, length(PkgIds)),
+        dies => 1,
+        perf_levels => [PerfLevel],
+        clusters => Clusters,
+        caches => Caches,
+        clock_domains => [],
+        numa_nodes => [],
+        cpus => Cpus
+    },
+    {Topo, AffinityIds}.
+
+%% ---------------- Affinity ----------------
+
+build_affinity(Raw, Os, AffinityIds, Method) ->
+    Quota =
+        case maps:get(cgroup_cpu_quota, Raw, undefined) of
+            #{quota_us := Q, period_us := P} when Q > 0, P > 0 ->
+                #{quota_us => Q, period_us => P, effective_cpus => Q / P};
+            _ ->
+                undefined
+        end,
+    SchedModel =
+        case {Os, Method} of
+            {wasm, _} -> virtual;
+            {_, beam} -> virtual;
+            {linux, _} -> hard_affinity;
+            {macos, _} -> qos_tiers;
+            _ -> virtual
+        end,
+    #{
+        cpu_ids => AffinityIds,
+        cgroup_cpu_quota => Quota,
+        scheduling_model => SchedModel,
+        beam_schedulers => silico_cpu_beam:beam_schedulers()
+    }.
+
+%% ---------------- Open Namespaced Capabilities Projection ----------------
+
+-spec capabilities(map()) -> map().
+capabilities(#{host := Host, memory := Mem, isa := Isa, topology := Topo, affinity := Aff}) ->
+    M0 = #{
+        <<"cpu.arch">> => atom_to_binary(maps:get(arch, Host, unknown), utf8),
+        <<"cpu.endian">> => atom_to_binary(maps:get(endian, Host, little), utf8),
+        <<"cpu.features">> => [atom_to_binary(F, utf8) || F <- maps:get(features, Isa, [])],
+        <<"cpu.vendor_extensions">> => maps:get(vendor_extensions, Isa, []),
+        <<"topology.is_hybrid">> => maps:get(is_hybrid, Topo, false),
+        <<"topology.logical_cpus">> => maps:get(logical_cpus, Topo, 0),
+        <<"topology.physical_cores">> => maps:get(physical_cores, Topo, 0),
+        <<"topology.packages">> => maps:get(packages, Topo, 1),
+        <<"topology.dies">> => maps:get(dies, Topo, 1),
+        <<"topology.perf_level_count">> => length(maps:get(perf_levels, Topo, [])),
+        <<"topology.cluster_count">> => length(maps:get(clusters, Topo, [])),
+        <<"topology.numa_node_count">> => length(maps:get(numa_nodes, Topo, [])),
+        <<"topology.affinity_cpu_ids">> => maps:get(cpu_ids, Aff, []),
+        <<"topology.scheduling_model">> => atom_to_binary(maps:get(scheduling_model, Aff, virtual), utf8),
+        <<"abi.os">> => atom_to_binary(maps:get(os, Host, unknown), utf8),
+        <<"abi.ptr_bits">> => maps:get(ptr_bits, Host, 64)
+    },
+    M1 = maybe_put_def(M0, <<"cpu.isa">>, maps:get(profile, Isa, undefined)),
+    M2 = maybe_put_def(M1, <<"cpu.vlen_bits">>, maps:get(vlen_bits, Isa, undefined)),
+    M3 = maybe_put_def(M2, <<"cpu.sme_svl_bits">>, maps:get(sme_svl_bits, Isa, undefined)),
+    M4 = maybe_put_def(M3, <<"cpu.brand">>, maps:get(brand, Host, undefined)),
+    M5 = maybe_put_def(M4, <<"cpu.vendor">>, maps:get(vendor, Host, undefined)),
+    M6 = maybe_put_def(M5, <<"mem.page_size">>, maps:get(page_size, Mem, undefined)),
+    M7 = maybe_put_def(M6, <<"mem.cache_line_size">>, maps:get(cache_line_size, Mem, undefined)),
+    M8 =
+        case maps:get(memory_model, Mem, undefined) of
+            undefined -> M7;
+            MM -> M7#{<<"mem.model">> => atom_to_binary(MM, utf8)}
+        end,
+    maybe_put_def(M8, <<"abi.libc">>, maps:get(libc_abi, Host, undefined)).
+
+%% ---------------- BEAM +sct Topology String Generator ----------------
+
+-spec beam_sct(map()) -> binary().
+beam_sct(#{topology := #{cpus := Cpus}} = Topo) ->
+    Method = maps:get(method, maps:get(probe, Topo, #{}), nif),
+    NumaTag = case Method =/= beam of true -> "N"; false -> "n" end,
+    Online = [C || C <- Cpus, maps:get(online, C, true)],
+    UniqueNuma = lists:usort([
+        maps:get(numa_node, C, 0)
+        || C <- Online,
+           maps:get(numa_node, C, undefined) =/= undefined
+    ]),
+    HasMultiNuma = length(UniqueNuma) > 1,
+    %% Detect sub-NUMA clustering (multiple NUMA nodes inside one physical package,
+    %% e.g., AMD NPS2/NPS4 or Intel SNC), which requires L..t..c..N..p ordering in ERTS.
+    SubNuma =
+        HasMultiNuma andalso
+        lists:any(
+            fun({_Pkg, Ms}) ->
+                length(lists:usort([undef_zero(maps:get(numa_node, M, 0)) || M <- Ms])) > 1
+            end,
+            group_by(fun(C) -> maps:get(package_id, C, 0) end, Online)
+        ),
+    ByScope = group_by(
+        fun(C) ->
+            {undef_zero(maps:get(numa_node, C, 0)), maps:get(package_id, C, 0)}
+        end,
+        Online
+    ),
+    {CpuToCoreThread, HasSmt} = lists:foldl(
+        fun({_Scope, Members}, {Acc, SmtAcc}) ->
+            CoreGroups = group_by(
+                fun(C) ->
+                    {maps:get(die_id, C, 0), maps:get(cluster_id, C, 0), maps:get(core_id, C, maps:get(id, C))}
+                end,
+                Members
+            ),
+            SortedCoreGroups = lists:sort(
+                fun({_, MsA}, {_, MsB}) ->
+                    lists:min([maps:get(id, M) || M <- MsA]) =< lists:min([maps:get(id, M) || M <- MsB])
+                end,
+                CoreGroups
+            ),
+            {Acc2, _, SmtAcc2} = lists:foldl(
+                fun({_CoreKey, Ms}, {M0, CoreIdx, Smt0}) ->
+                    SortedMs = lists:sort(fun(A, B) -> maps:get(id, A) =< maps:get(id, B) end, Ms),
+                    {M1, _} = lists:foldl(
+                        fun(C, {MA, ThrIdx}) ->
+                            {MA#{maps:get(id, C) => {CoreIdx, ThrIdx}}, ThrIdx + 1}
+                        end,
+                        {M0, 0},
+                        SortedMs
+                    ),
+                    {M1, CoreIdx + 1, Smt0 orelse length(SortedMs) > 1}
+                end,
+                {Acc, 0, SmtAcc},
+                SortedCoreGroups
+            ),
+            {Acc2, SmtAcc2}
+        end,
+        {#{}, false},
+        ByScope
+    ),
+    Sorted = lists:sort(
+        fun(A, B) ->
+            {CoreA, ThrA} = maps:get(maps:get(id, A), CpuToCoreThread, {maps:get(id, A), 0}),
+            {CoreB, ThrB} = maps:get(maps:get(id, B), CpuToCoreThread, {maps:get(id, B), 0}),
+            KeyA =
+                case SubNuma of
+                    true -> {maps:get(package_id, A, 0), undef_zero(maps:get(numa_node, A, 0)), CoreA, ThrA, maps:get(id, A, 0)};
+                    false -> {undef_zero(maps:get(numa_node, A, 0)), maps:get(package_id, A, 0), CoreA, ThrA, maps:get(id, A, 0)}
+                end,
+            KeyB =
+                case SubNuma of
+                    true -> {maps:get(package_id, B, 0), undef_zero(maps:get(numa_node, B, 0)), CoreB, ThrB, maps:get(id, B, 0)};
+                    false -> {undef_zero(maps:get(numa_node, B, 0)), maps:get(package_id, B, 0), CoreB, ThrB, maps:get(id, B, 0)}
+                end,
+            KeyA =< KeyB
+        end,
+        Online
+    ),
+    Parts = lists:map(
+        fun(C) ->
+            Id = maps:get(id, C),
+            {CoreIdx, ThrIdx} = maps:get(Id, CpuToCoreThread, {Id, 0}),
+            L = integer_to_list(Id),
+            TPart = case HasSmt of true -> "t" ++ integer_to_list(ThrIdx); false -> "" end,
+            Core = integer_to_list(CoreIdx),
+            P = integer_to_list(maps:get(package_id, C, 0)),
+            case {HasMultiNuma, SubNuma} of
+                {true, true} ->
+                    N = integer_to_list(undef_zero(maps:get(numa_node, C, 0))),
+                    "L" ++ L ++ TPart ++ "c" ++ Core ++ NumaTag ++ N ++ "p" ++ P;
+                {true, false} ->
+                    N = integer_to_list(undef_zero(maps:get(numa_node, C, 0))),
+                    "L" ++ L ++ TPart ++ "c" ++ Core ++ "p" ++ P ++ NumaTag ++ N;
+                {false, _} ->
+                    "L" ++ L ++ TPart ++ "c" ++ Core ++ "p" ++ P
+            end
+        end,
+        Sorted
+    ),
+    list_to_binary(string:join(Parts, ":")).
+
+%% ---------------- Formatted Topology Summary ----------------
+
+-spec format_topology(map()) -> binary().
+format_topology(#{probe := Probe, host := Host, memory := Mem, isa := Isa, topology := Topo, affinity := Aff}) ->
+    BrandLine =
+        case maps:get(brand, Host, undefined) of
+            undefined -> "";
+            B -> io_lib:format("  Brand:    ~s~n", [B])
+        end,
+    PageStr = case maps:get(page_size, Mem, undefined) of undefined -> "unknown"; PS -> integer_to_list(PS) ++ " B" end,
+    LineStr = case maps:get(cache_line_size, Mem, undefined) of undefined -> "unknown"; LS -> integer_to_list(LS) ++ " B" end,
+    IsaProf = case maps:get(profile, Isa, undefined) of undefined -> "unknown"; P -> binary_to_list(P) end,
+    Header = io_lib:format(
+        "Silico.CPU (~s/~s, method=~s)~n"
+        "~s"
+        "  Memory:   page=~s, cache_line=~s, model=~s~n"
+        "  ISA:      profile=~s, features=[~s]~s~s~n"
+        "  CPUs:     logical=~B, physical=~B, hybrid=~s~n"
+        "  Affinity: cpus=~s~s, model=~s~n",
+        [
+            maps:get(os, Host),
+            maps:get(arch, Host),
+            maps:get(method, Probe),
+            BrandLine,
+            PageStr,
+            LineStr,
+            maps:get(memory_model, Mem, unknown),
+            IsaProf,
+            string:join([atom_to_list(F) || F <- maps:get(features, Isa, [])], ","),
+            format_opt_bits(" vlen=", maps:get(vlen_bits, Isa, undefined)),
+            format_opt_bits(" sme_svl=", maps:get(sme_svl_bits, Isa, undefined)),
+            maps:get(logical_cpus, Topo, 0),
+            maps:get(physical_cores, Topo, 0),
+            maps:get(is_hybrid, Topo, false),
+            format_id_list(maps:get(cpu_ids, Aff, [])),
+            format_opt_quota(maps:get(cgroup_cpu_quota, Aff, undefined)),
+            maps:get(scheduling_model, Aff, virtual)
+        ]
+    ),
+    TiersStr = [
+        "  Perf Levels (fastest-first):\n"
+        | [
+            io_lib:format(
+                "    [~B] ~s cpus=~s phys=~B~s~s~s~n",
+                [
+                    maps:get(rank, Pl),
+                    format_tier_label(Pl),
+                    format_id_list(maps:get(cpu_ids, Pl, [])),
+                    maps:get(physical_cores, Pl, 0),
+                    format_opt_int(" cap=", maps:get(capacity, Pl, undefined)),
+                    format_opt_mhz(maps:get(max_freq_khz, Pl, undefined)),
+                    format_opt_bytes(" L2=", maps:get(l2_bytes, Pl, undefined))
+                ]
+            )
+            || Pl <- maps:get(perf_levels, Topo, [])
+        ]
+    ],
+    ClustersStr = [
+        "  Clusters:\n"
+        | [
+            io_lib:format(
+                "    cluster ~B (tier=~B die=~B~s src=~s): cpus=~s~n",
+                [
+                    maps:get(id, Cl),
+                    maps:get(perf_level_rank, Cl, 0),
+                    maps:get(die_id, Cl, 0),
+                    format_opt_bin(" type=", maps:get(cluster_type, Cl, undefined)),
+                    maps:get(source, Cl, unknown),
+                    format_id_list(maps:get(cpu_ids, Cl, []))
+                ]
+            )
+            || Cl <- maps:get(clusters, Topo, [])
+        ]
+    ],
+    iolist_to_binary([Header, TiersStr, ClustersStr]).
+
+format_opt_bits(_Prefix, undefined) -> "";
+format_opt_bits(Prefix, Bits) -> Prefix ++ integer_to_list(Bits) ++ "b".
+
+format_opt_int(_Prefix, undefined) -> "";
+format_opt_int(Prefix, N) -> Prefix ++ integer_to_list(N).
+
+format_opt_mhz(undefined) -> "";
+format_opt_mhz(Khz) -> io_lib:format(" max=~.2fGHz", [Khz / 1000000.0]).
+
+format_opt_bytes(_Prefix, undefined) -> "";
+format_opt_bytes(Prefix, B) when B >= 1048576 -> io_lib:format("~s~BMiB", [Prefix, B div 1048576]);
+format_opt_bytes(Prefix, B) when B >= 1024 -> io_lib:format("~s~BKiB", [Prefix, B div 1024]);
+format_opt_bytes(Prefix, B) -> Prefix ++ integer_to_list(B) ++ "B".
+
+format_opt_bin(_Prefix, undefined) -> "";
+format_opt_bin(Prefix, Bin) -> Prefix ++ binary_to_list(Bin).
+
+format_opt_quota(#{effective_cpus := Eff}) when is_number(Eff) ->
+    io_lib:format(", quota=~.2f", [float(Eff)]);
+format_opt_quota(_) ->
+    "".
+
+format_tier_label(Pl) ->
+    Role = maps:get(role, Pl, homogeneous),
+    case first_defined([maps:get(name, Pl, undefined), maps:get(microarch, Pl, undefined)]) of
+        undefined -> atom_to_list(Role);
+        Label -> io_lib:format("~s (~s)", [Label, Role])
+    end.
+
+format_id_list([]) -> "[]";
+format_id_list(Ids) ->
+    Sorted = lists:usort(Ids),
+    Ranges = collapse_ranges(Sorted),
+    "[" ++ string:join(Ranges, ",") ++ "]".
+
+collapse_ranges([]) -> [];
+collapse_ranges([H | T]) -> collapse_ranges(T, H, H, []).
+
+collapse_ranges([], Start, End, Acc) ->
+    lists:reverse([fmt_range(Start, End) | Acc]);
+collapse_ranges([H | T], Start, End, Acc) when H =:= End + 1 ->
+    collapse_ranges(T, Start, H, Acc);
+collapse_ranges([H | T], Start, End, Acc) ->
+    collapse_ranges(T, H, H, [fmt_range(Start, End) | Acc]).
+
+fmt_range(A, A) -> integer_to_list(A);
+fmt_range(A, B) -> integer_to_list(A) ++ "-" ++ integer_to_list(B).
+
+%% ---------------- /proc/cpuinfo Parser ----------------
+
+parse_proc_cpuinfo(<<>>) ->
+    #{per_cpu => #{}, common_features => [], riscv_isas => []};
+parse_proc_cpuinfo(Bin) ->
+    Blocks = binary:split(Bin, <<"\n\n">>, [global, trim_all]),
+    {PerCpu, FeatLists, Brand, Vendor, RiscvIsas} = lists:foldl(
+        fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc}) ->
+            KV = parse_cpuinfo_block(Block),
+            ProcId = parse_opt_int(maps:get(<<"processor">>, KV, undefined)),
+            Brand1 = first_bin(BAcc, maps:get(<<"model name">>, KV, maps:get(<<"hardware">>, KV, undefined))),
+            Vendor1 = first_bin(VAcc, maps:get(<<"vendor_id">>, KV, undefined)),
+            Riscv1 =
+                case maps:get(<<"isa">>, KV, undefined) of
+                    RBin when is_binary(RBin), byte_size(RBin) > 0 -> [RBin | RAcc];
+                    _ -> RAcc
+                end,
+            FeatsBin = maps:get(<<"features">>, KV, maps:get(<<"flags">>, KV, undefined)),
+            FAcc1 =
+                case FeatsBin of
+                    FB when is_binary(FB), byte_size(FB) > 0 ->
+                        Toks = [list_to_binary(T) || T <- string:tokens(binary_to_list(FB), " \t")],
+                        [Toks | FAcc];
+                    _ ->
+                        FAcc
+                end,
+            Impl = parse_opt_hex(maps:get(<<"cpu implementer">>, KV, undefined)),
+            Part = parse_opt_hex(maps:get(<<"cpu part">>, KV, undefined)),
+            PAcc1 =
+                case ProcId of
+                    Id when is_integer(Id) ->
+                        Info =
+                            case {Impl, Part} of
+                                {I, P} when is_integer(I), is_integer(P) ->
+                                    #{midr => (I bsl 24) bor (P bsl 4)};
+                                _ ->
+                                    #{}
+                            end,
+                        PAcc#{Id => Info};
+                    _ ->
+                        PAcc
+                end,
+            {PAcc1, FAcc1, Brand1, Vendor1, Riscv1}
+        end,
+        {#{}, [], undefined, undefined, []},
+        Blocks
+    ),
+    CommonFeats = intersect_lists(FeatLists),
+    #{
+        per_cpu => PerCpu,
+        common_features => CommonFeats,
+        brand => Brand,
+        vendor => Vendor,
+        riscv_isas => lists:reverse(RiscvIsas)
+    }.
+
+parse_cpuinfo_block(Block) ->
+    Lines = binary:split(Block, <<"\n">>, [global, trim_all]),
+    lists:foldl(
+        fun(Line, Acc) ->
+            case binary:split(Line, <<":">>) of
+                [K, V] ->
+                    Key = list_to_binary(string:lowercase(string:trim(binary_to_list(K)))),
+                    Val = list_to_binary(string:trim(binary_to_list(V))),
+                    Acc#{Key => Val};
+                _ ->
+                    Acc
+            end
+        end,
+        #{},
+        Lines
+    ).
+
+intersect_lists([]) ->
+    [];
+intersect_lists([First | Rest]) ->
+    Init = sets:from_list(First),
+    Final = lists:foldl(fun(L, Acc) -> sets:intersection(Acc, sets:from_list(L)) end, Init, Rest),
+    sets:to_list(Final).
+
+%% ---------------- ARM MIDR_EL1 Decoder ----------------
+
+-spec decode_midr(non_neg_integer()) -> binary() | undefined.
+decode_midr(Midr) when is_integer(Midr), Midr > 0 ->
+    Impl = (Midr bsr 24) band 16#FF,
+    Part = (Midr bsr 4) band 16#FFF,
+    decode_arm_part(Impl, Part);
+decode_midr(_) ->
+    undefined.
+
+decode_arm_part(16#41, 16#d03) -> <<"Cortex-A53">>;
+decode_arm_part(16#41, 16#d04) -> <<"Cortex-A35">>;
+decode_arm_part(16#41, 16#d05) -> <<"Cortex-A55">>;
+decode_arm_part(16#41, 16#d07) -> <<"Cortex-A57">>;
+decode_arm_part(16#41, 16#d08) -> <<"Cortex-A72">>;
+decode_arm_part(16#41, 16#d09) -> <<"Cortex-A73">>;
+decode_arm_part(16#41, 16#d0a) -> <<"Cortex-A75">>;
+decode_arm_part(16#41, 16#d0b) -> <<"Cortex-A76">>;
+decode_arm_part(16#41, 16#d0c) -> <<"Neoverse-N1">>;
+decode_arm_part(16#41, 16#d0d) -> <<"Cortex-A77">>;
+decode_arm_part(16#41, 16#d40) -> <<"Neoverse-V1">>;
+decode_arm_part(16#41, 16#d41) -> <<"Cortex-A78">>;
+decode_arm_part(16#41, 16#d44) -> <<"Cortex-X1">>;
+decode_arm_part(16#41, 16#d46) -> <<"Cortex-A510">>;
+decode_arm_part(16#41, 16#d47) -> <<"Cortex-A710">>;
+decode_arm_part(16#41, 16#d48) -> <<"Cortex-X2">>;
+decode_arm_part(16#41, 16#d49) -> <<"Neoverse-N2">>;
+decode_arm_part(16#41, 16#d4a) -> <<"Neoverse-E1">>;
+decode_arm_part(16#41, 16#d4b) -> <<"Cortex-A78C">>;
+decode_arm_part(16#41, 16#d4d) -> <<"Cortex-A715">>;
+decode_arm_part(16#41, 16#d4e) -> <<"Cortex-X3">>;
+decode_arm_part(16#41, 16#d4f) -> <<"Neoverse-V2">>;
+decode_arm_part(16#41, 16#d80) -> <<"Cortex-A520">>;
+decode_arm_part(16#41, 16#d81) -> <<"Cortex-A720">>;
+decode_arm_part(16#41, 16#d82) -> <<"Cortex-X4">>;
+decode_arm_part(16#41, 16#d84) -> <<"Neoverse-V3">>;
+decode_arm_part(16#41, 16#d85) -> <<"Cortex-X925">>;
+decode_arm_part(16#41, 16#d87) -> <<"Cortex-A725">>;
+decode_arm_part(16#41, 16#d8e) -> <<"Neoverse-N3">>;
+decode_arm_part(16#51, 16#001) -> <<"Qualcomm Oryon">>;
+decode_arm_part(16#c0, 16#ac3) -> <<"AmpereOne">>;
+decode_arm_part(16#c0, 16#ac4) -> <<"AmpereOne-M">>;
+decode_arm_part(_, _) -> undefined.
+
+%% ---------------- Size & Generic Helpers ----------------
+
+-spec parse_size_bytes(binary() | string() | integer() | undefined) -> non_neg_integer() | undefined.
+parse_size_bytes(undefined) -> undefined;
+parse_size_bytes(N) when is_integer(N), N >= 0 -> N;
+parse_size_bytes(Bin) when is_binary(Bin) -> parse_size_bytes(binary_to_list(Bin));
+parse_size_bytes(Str) when is_list(Str) ->
+    T = string:trim(Str),
+    case T of
+        "" -> undefined;
+        _ ->
+            Last = lists:last(T),
+            {NumStr, Mult} =
+                case Last of
+                    $K -> {lists:droplast(T), 1024};
+                    $k -> {lists:droplast(T), 1024};
+                    $M -> {lists:droplast(T), 1048576};
+                    $m -> {lists:droplast(T), 1048576};
+                    $G -> {lists:droplast(T), 1073741824};
+                    $g -> {lists:droplast(T), 1073741824};
+                    _ -> {T, 1}
+                end,
+            try list_to_integer(string:trim(NumStr)) * Mult of
+                V when V >= 0 -> V;
+                _ -> undefined
+            catch
+                _:_ -> undefined
+            end
+    end.
+
+group_by(KeyFn, List) ->
+    Map = lists:foldl(
+        fun(Item, Acc) ->
+            K = KeyFn(Item),
+            maps:update_with(K, fun(Vs) -> [Item | Vs] end, [Item], Acc)
+        end,
+        #{},
+        List
+    ),
+    [{K, lists:reverse(Vs)} || {K, Vs} <- maps:to_list(Map)].
+
+chunk_list([], _N) -> [];
+chunk_list(List, N) when N > 0 ->
+    {H, T} = safe_split(N, List),
+    [H | chunk_list(T, N)].
+
+safe_split(N, List) when length(List) =< N -> {List, []};
+safe_split(N, List) -> lists:split(N, List).
+
+is_subset(Sub, Super) ->
+    Set = sets:from_list(Super),
+    lists:all(fun(E) -> sets:is_element(E, Set) end, Sub).
+
+undef_zero(undefined) -> 0;
+undef_zero(N) when is_integer(N) -> N.
+
+first_defined([]) -> undefined;
+first_defined([undefined | Rest]) -> first_defined(Rest);
+first_defined([V | _]) -> V.
+
+max_defined(List) ->
+    case [V || V <- List, is_integer(V)] of
+        [] -> undefined;
+        Nums -> lists:max(Nums)
+    end.
+
+min_defined(List) ->
+    case [V || V <- List, is_integer(V)] of
+        [] -> undefined;
+        Nums -> lists:min(Nums)
+    end.
+
+empty_to_undef(undefined) -> undefined;
+empty_to_undef(<<>>) -> undefined;
+empty_to_undef(B) -> B.
+
+maybe_put_def(Map, _Key, undefined) -> Map;
+maybe_put_def(Map, Key, Val) -> Map#{Key => Val}.
+
+strip_undefined(Map) when is_map(Map) ->
+    maps:fold(
+        fun
+            (_K, undefined, Acc) -> Acc;
+            (K, V, Acc) -> Acc#{K => strip_undefined(V)}
+        end,
+        #{},
+        Map
+    );
+strip_undefined(List) when is_list(List) ->
+    [strip_undefined(E) || E <- List];
+strip_undefined(Other) ->
+    Other.
+
+first_bin(undefined, B) when is_binary(B), byte_size(B) > 0 -> B;
+first_bin(<<>>, B) when is_binary(B), byte_size(B) > 0 -> B;
+first_bin(A, _) -> A.
+
+parse_opt_int(undefined) -> undefined;
+parse_opt_int(Bin) ->
+    try list_to_integer(string:trim(binary_to_list(Bin))) catch _:_ -> undefined end.
+
+parse_opt_hex(undefined) -> undefined;
+parse_opt_hex(Bin) ->
+    case string:trim(binary_to_list(Bin)) of
+        "0x" ++ H -> try list_to_integer(H, 16) catch _:_ -> undefined end;
+        "0X" ++ H -> try list_to_integer(H, 16) catch _:_ -> undefined end;
+        _ -> undefined
+    end.

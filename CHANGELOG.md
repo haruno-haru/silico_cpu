@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to `silico_cpu` are documented in this file.
+
+## [0.1.0] - 2026-12-15
+
+### Added
+- Single unified zero-dependency Hex package (`silico_cpu`) supporting Erlang (`rebar3`), Elixir (`mix`), and Gleam (`gleam`) from one repository root.
+- Stateless read-only C11 NIF (`c_src/silico_cpu_nif.c`) probing macOS (`sysctlbyname` + `IOKit` per-CPU clusters) and Linux (`sysfs`, `possible`-sized dynamic `CPU_ALLOC` `sched_getaffinity(getpid(), ...)`, `getauxval`, `prctl` SVE/SME vector lengths, `CPUID` + `XGETBV`, NUMA, cgroup v2/v1 ancestor walks).
+- Pure-Erlang Linux probe (`prim_file` `sysfs`, `/proc/self/auxv`, `/proc/sys/abi/{sve,sme}_default_vector_length`, `/proc/cpuinfo`, `/proc/self/status`, NUMA, cgroup) and isolated pure-Erlang macOS `sysctl` probe.
+- Zero-copy versioned `persistent_term` snapshot caching (written only when changed, never caching errors or degraded fallbacks), explicit `force_refresh` (`refresh_topology/1` in Gleam), and always-live `affinity/0,1`.
+- Snapshot-only query helpers `logical_cpu/2` and `has_feature/2` (`has_feature?/2` in Elixir).
+- Sandbox-safe pure BEAM VM fallback (`method: :beam`) and tri-state env-over-config NIF opt-out (`SILICO_CPU_NO_NIF` > `SILICO_CPU_PURE_ERLANG` > Wasm targets > `config :silico_cpu, nif: false`).
+- Fastest-first heterogeneous tier ranking, cluster/cache/clock/NUMA model, cumulative ISA feature detection, open namespaced `capabilities/0,1` projection, `format_topology/0,1`, JSON-encodable topology structures (including optional `Jason.Encoder` and Elixir `JSON.Encoder`), and ERTS-validated `beam_sct/0,1`.

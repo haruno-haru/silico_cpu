@@ -1,0 +1,335 @@
+defmodule SilicoCpu.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :silico_cpu,
+      version: "0.1.0",
+      elixir: "~> 1.15",
+      start_permanent: Mix.env() == :prod,
+      compilers: [:silico_cpu_nif | Mix.compilers()],
+      erlc_paths: ["src"],
+      elixirc_paths: ["lib"],
+      deps: deps(),
+      name: "Silico.CPU",
+      description:
+        "Read-only CPU topology, heterogeneous core and cluster detection, ISA features, and affinity introspection for Erlang, Elixir, and Gleam.",
+      package: package(),
+      docs: docs()
+    ]
+  end
+
+  def application do
+    [
+      extra_applications: []
+    ]
+  end
+
+  defp deps do
+    [
+      {:jason, "~> 1.4", optional: true},
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false}
+    ]
+  end
+
+  defp package do
+    [
+      name: "silico_cpu",
+      licenses: ["Apache-2.0"],
+      build_tools: ["mix", "rebar3", "gleam"],
+      links: %{
+        "GitHub" => "https://github.com/haruno-haru/silico_cpu"
+      },
+      files: ~w(
+        c_src
+        lib
+        src
+        Makefile
+        mix.exs
+        rebar.config
+        gleam.toml
+        README.md
+        LICENSE
+        CHANGELOG.md
+      )
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_url: "https://github.com/haruno-haru/silico_cpu",
+      source_ref: "v0.1.0",
+      extras: ["README.md", "CHANGELOG.md", "LICENSE"]
+    ]
+  end
+end
+
+defmodule Mix.Tasks.Compile.SilicoCpuNif do
+  @moduledoc false
+  use Mix.Task.Compiler
+
+  @sources ["c_src/silico_cpu_nif.c", "Makefile"]
+
+  @impl true
+  def run(_args) do
+    cond do
+      not supported_os?() ->
+        remove_stale_nif()
+        {:noop, []}
+
+      skip_nif?() ->
+        remove_stale_nif()
+        {:noop, []}
+
+      true ->
+        build_nif()
+    end
+  end
+
+  @impl true
+  def clean do
+    remove_stale_nif()
+    :ok
+  end
+
+  defp priv_dir do
+    Path.join(Mix.Project.app_path(), "priv")
+  end
+
+  defp nif_path do
+    Path.join(priv_dir(), "silico_cpu_nif.so")
+  end
+
+  defp ensure_isolated_priv_dir do
+    dir = priv_dir()
+
+    case File.lstat(dir) do
+      {:ok, %{type: :symlink}} ->
+        File.rm!(dir)
+        File.mkdir_p!(dir)
+
+      {:ok, %{type: :directory}} ->
+        :ok
+
+      _ ->
+        File.mkdir_p!(dir)
+    end
+
+    dir
+  end
+
+  defp remove_stale_nif do
+    dir = priv_dir()
+
+    case File.lstat(dir) do
+      {:ok, %{type: :symlink}} ->
+        File.rm(dir)
+        File.mkdir_p(dir)
+
+      _ ->
+        File.rm(nif_path())
+    end
+
+    File.rm(stamp_path())
+    :ok
+  end
+
+  defp supported_os? do
+    case :os.type() do
+      {:unix, :linux} -> true
+      {:unix, :darwin} -> true
+      _ -> false
+    end
+  end
+
+  # Precedence (highest to lowest):
+  # 1. SILICO_CPU_NO_NIF (1/true/yes -> skip; 0/false/no -> build, overriding config/wasm)
+  # 2. SILICO_CPU_PURE_ERLANG (same tri-state)
+  # 3. Wasm cross-target env vars (MIX_TARGET / REBAR_TARGET)
+  # 4. Application config `config :silico_cpu, nif: false`
+  # 5. Default: build NIF
+  defp skip_nif? do
+    case parse_env_bool("SILICO_CPU_NO_NIF") do
+      {:ok, skip?} ->
+        skip?
+
+      :unset ->
+        case parse_env_bool("SILICO_CPU_PURE_ERLANG") do
+          {:ok, skip?} ->
+            skip?
+
+          :unset ->
+            wasm_target?() or Application.get_env(:silico_cpu, :nif, true) == false
+        end
+    end
+  end
+
+  defp parse_env_bool(key) do
+    case System.get_env(key) do
+      nil ->
+        :unset
+
+      val ->
+        case String.downcase(String.trim(val)) do
+          v when v in ["1", "true", "yes"] -> {:ok, true}
+          v when v in ["0", "false", "no"] -> {:ok, false}
+          _ -> :unset
+        end
+    end
+  end
+
+  defp wasm_target? do
+    ["MIX_TARGET", "REBAR_TARGET"]
+    |> Enum.any?(fn key ->
+      case System.get_env(key) do
+        nil -> false
+        val -> String.contains?(String.downcase(val), "wasm")
+      end
+    end)
+  end
+
+  defp build_nif do
+    erts_inc = erts_include_dir()
+
+    case find_toolchain() do
+      {:ok, make_path, cc_override} ->
+        fingerprint = build_fingerprint(erts_inc, cc_override)
+
+        if up_to_date?(fingerprint) do
+          {:noop, []}
+        else
+          dir = ensure_isolated_priv_dir()
+          env = [{"ERTS_INCLUDE_DIR", erts_inc}] ++ cc_override
+
+          case System.cmd(make_path, ["-B", "PRIV_DIR=#{dir}", "all"],
+                 env: env,
+                 stderr_to_stdout: true
+               ) do
+            {_out, 0} ->
+              write_stamp(fingerprint)
+              {:ok, []}
+
+            {out, status} ->
+              handle_build_failure("Failed to compile silico_cpu C NIF (exit #{status}).\n#{out}")
+          end
+        end
+
+      {:error, reason} ->
+        handle_build_failure(reason)
+    end
+  end
+
+  defp handle_build_failure(reason) do
+    if parse_env_bool("SILICO_CPU_REQUIRE_NIF") == {:ok, true} do
+      Mix.raise(reason)
+    else
+      remove_stale_nif()
+
+      Mix.shell().info(
+        "[silico_cpu] Optional C NIF skipped (#{reason}); using pure-Erlang method."
+      )
+
+      {:noop, []}
+    end
+  end
+
+  defp find_toolchain do
+    make_path = System.find_executable("make")
+    cc = System.get_env("CC")
+
+    {cc_path, cc_override} =
+      case cc do
+        val when is_binary(val) ->
+          case val |> String.trim() |> String.split(~r/\s+/, parts: 2) do
+            [first | _] when first != "" ->
+              {System.find_executable(first), []}
+
+            _ ->
+              find_default_cc(true)
+          end
+
+        _ ->
+          find_default_cc(false)
+      end
+
+    cond do
+      is_nil(make_path) -> {:error, "make not found in PATH"}
+      is_nil(cc_path) -> {:error, "no C compiler found in PATH"}
+      true -> {:ok, make_path, cc_override}
+    end
+  end
+
+  defp find_default_cc(force_override?) do
+    case Enum.find_value(["cc", "clang", "gcc"], fn name ->
+           case System.find_executable(name) do
+             nil -> nil
+             path -> {path, name}
+           end
+         end) do
+      nil -> {nil, []}
+      {path, "cc"} when not force_override? -> {path, []}
+      {path, _other} -> {path, [{"CC", path}]}
+    end
+  end
+
+  defp erts_include_dir do
+    case System.get_env("ERTS_INCLUDE_DIR") do
+      val when is_binary(val) and byte_size(val) > 0 ->
+        String.trim(val)
+
+      _ ->
+        Path.join([
+          to_string(:code.root_dir()),
+          "erts-#{:erlang.system_info(:version)}",
+          "include"
+        ])
+    end
+  end
+
+  defp stamp_path do
+    Path.join(Mix.Project.manifest_path(), "silico_cpu_nif.stamp")
+  end
+
+  defp build_fingerprint(erts_inc, cc_override) do
+    effective_cc =
+      case cc_override do
+        [{"CC", path}] -> path
+        _ -> System.get_env("CC") || ""
+      end
+
+    Enum.join(
+      [
+        erts_inc,
+        effective_cc,
+        System.get_env("CFLAGS") || "",
+        System.get_env("LDFLAGS") || "",
+        System.get_env("LDLIBS") || "",
+        System.get_env("CROSSCOMPILE") || "",
+        System.get_env("MIX_TARGET") || "",
+        System.get_env("REBAR_TARGET") || ""
+      ],
+      "\n"
+    )
+  end
+
+  defp write_stamp(fingerprint) do
+    path = stamp_path()
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, fingerprint)
+  end
+
+  defp up_to_date?(fingerprint) do
+    with {:ok, saved} when saved == fingerprint <- File.read(stamp_path()),
+         {:ok, %{type: :regular, mtime: nif_mtime}} <- File.lstat(nif_path(), time: :posix) do
+      Enum.all?(@sources, fn src ->
+        case File.stat(src, time: :posix) do
+          {:ok, %{mtime: src_mtime}} -> nif_mtime >= src_mtime
+          _ -> false
+        end
+      end)
+    else
+      _ -> false
+    end
+  end
+end

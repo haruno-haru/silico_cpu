@@ -1,0 +1,136 @@
+defmodule Silico.CPUTest do
+  use ExUnit.Case, async: true
+
+  alias Silico.CPU
+  alias Silico.CPU.Types.{Affinity, Cluster, ISA, LogicalCPU, PerfLevel, Topology}
+
+  test "probes live host topology, capabilities, formatted summary, JSON, and BEAM +sct" do
+    assert {:ok, %Topology{} = topo} = CPU.topology()
+    assert topo.logical_cpus >= 1
+    assert topo.physical_cores >= 1
+    assert [%PerfLevel{rank: 0} | _] = topo.perf_levels
+    assert [%Cluster{} | _] = topo.clusters
+    assert %ISA{} = topo.isa
+    assert %Affinity{} = topo.affinity
+    assert topo.affinity.cpu_ids != []
+
+    assert {:ok, %Topology{} = refreshed} = CPU.topology(force_refresh: true)
+    assert refreshed.logical_cpus == topo.logical_cpus
+
+    assert {:ok, %Affinity{} = live_aff} = CPU.affinity()
+    assert live_aff.cpu_ids != []
+
+    assert {:ok, caps} = CPU.capabilities(topo)
+    assert is_binary(caps["cpu.arch"])
+    assert is_integer(caps["topology.logical_cpus"])
+    assert is_list(caps["topology.affinity_cpu_ids"])
+    refute Map.has_key?(caps, "cpu.verified")
+
+    assert {:ok, summary} = CPU.format_topology(topo)
+    assert summary =~ "Silico.CPU"
+    assert summary =~ "method="
+    assert summary =~ "Affinity:"
+    refute summary =~ "verified="
+    assert summary =~ "Perf Levels"
+
+    refute inspect(topo) =~ "raw_erlang"
+
+    if Code.ensure_loaded?(Jason) do
+      encoded = Jason.encode!(topo)
+      refute encoded =~ "raw_erlang"
+      decoded = Jason.decode!(encoded)
+      assert decoded["logical_cpus"] == topo.logical_cpus
+      assert is_list(decoded["affinity"]["cpu_ids"])
+    end
+
+    if Code.ensure_loaded?(JSON) do
+      encoded = JSON.encode!(topo)
+      refute encoded =~ "raw_erlang"
+      decoded = JSON.decode!(encoded)
+      assert decoded["logical_cpus"] == topo.logical_cpus
+      assert is_list(decoded["affinity"]["cpu_ids"])
+    end
+
+    assert {:ok, sct} = CPU.beam_sct(topo)
+    assert sct =~ "L0"
+  end
+
+  test "supports :pure_erlang and :beam methods and validates options" do
+    assert {:ok, %Topology{} = pure} = CPU.topology(method: :pure_erlang)
+    assert pure.probe.method in [:pure_erlang, :beam]
+    assert pure.logical_cpus >= 1
+
+    assert {:ok, %Topology{} = topo} = CPU.topology(method: :beam)
+    assert topo.probe.method == :beam
+    assert topo.affinity.scheduling_model == :virtual
+    assert topo.host.brand == nil
+    assert [%PerfLevel{name: nil, microarch: nil, role: :homogeneous}] = topo.perf_levels
+    {:ok, beam_summary} = CPU.format_topology(topo)
+    refute beam_summary =~ "Unknown CPU"
+
+    assert {:error, {:unknown_options, [:alpha, :zeta]}} =
+             CPU.topology(zeta: 1, alpha: 2, zeta: 3)
+
+    assert {:error, {:invalid_method, :nope}} = CPU.topology(method: :nope)
+    assert {:error, {:invalid_option, {:force_refresh, :yes}}} = CPU.topology(force_refresh: :yes)
+  end
+
+  test "provides snapshot-only logical_cpu/2 and has_feature?/2 helpers" do
+    raw = %{
+      os: :linux,
+      arch: :aarch64,
+      endian: :little,
+      ptr_bits: 64,
+      isa_features: ["neon", "bf16"],
+      vendor_extensions: ["apple.amx_v2"],
+      beam_cpus: [
+        %{id: 0, online: true, schedulable: true, package_id: 0, core_id: 0},
+        %{id: 4, online: true, schedulable: true, package_id: 0, core_id: 1}
+      ]
+    }
+
+    topo = :silico_cpu.normalize_raw(raw, :pure_erlang) |> CPU.from_erlang()
+    assert {:ok, %LogicalCPU{id: 4}} = CPU.logical_cpu(topo, 4)
+    assert :error = CPU.logical_cpu(topo, 2)
+    assert :error = CPU.logical_cpu(topo, -1)
+    assert CPU.has_feature?(topo, :bf16) == true
+    assert CPU.has_feature?(topo, "bf16") == true
+    assert CPU.has_feature?(topo, :sve2) == false
+    assert CPU.has_feature?(topo, "apple.amx_v2") == false
+    assert CPU.has_feature?(topo, "nonexistent_feature_no_atom_leak") == false
+  end
+
+  test "enforces env-over-config NIF disable precedence" do
+    assert :silico_cpu_nif.resolve_nif_disabled(%{}, true) == false
+    assert :silico_cpu_nif.resolve_nif_disabled(%{}, false) == true
+    assert :silico_cpu_nif.resolve_nif_disabled(%{no_nif: ~c"0"}, false) == false
+    assert :silico_cpu_nif.resolve_nif_disabled(%{no_nif: ~c"1"}, true) == true
+    assert :silico_cpu_nif.resolve_nif_disabled(%{pure_erlang: ~c"false"}, false) == false
+    assert :silico_cpu_nif.resolve_nif_disabled(%{mix_target: ~c"wasm32"}, true) == true
+  end
+
+  test "converts Erlang undefined fields cleanly to Elixir nil" do
+    raw = %{
+      os: :wasm,
+      arch: :wasm32,
+      endian: :little,
+      ptr_bits: 32,
+      logical_cpus: 2,
+      physical_cores: 2,
+      beam_cpus: [
+        %{id: 0, online: true, schedulable: true, package_id: 0, core_id: 0},
+        %{id: 1, online: true, schedulable: true, package_id: 0, core_id: 1}
+      ],
+      affinity_cpu_ids: [0, 1],
+      warnings: ["wasm_virtual_cpu_topology"]
+    }
+
+    topo = :silico_cpu.normalize_raw(raw, :beam) |> CPU.from_erlang()
+    assert topo.host.os == :wasm
+    assert topo.host.arch == :wasm32
+    assert topo.host.brand == nil
+    assert topo.memory.page_size == nil
+    assert topo.isa.sme_svl_bits == nil
+    assert topo.affinity.cgroup_cpu_quota == nil
+  end
+end
