@@ -1,0 +1,205 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (OTP ${{ matrix.otp }} / Elixir ${{ matrix.elixir }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            otp: "26"
+            elixir: "1.15"
+            gleam: ""
+          - os: ubuntu-24.04
+            otp: "27"
+            elixir: "1.18"
+            gleam: "latest"
+          - os: ubuntu-24.04
+            otp: "28"
+            elixir: "1.18"
+            gleam: "latest"
+          - os: ubuntu-24.04-arm
+            otp: "28"
+            elixir: "1.18"
+            gleam: "latest"
+          - os: macos-15
+            otp: "28"
+            elixir: "1.18"
+            gleam: "latest"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up BEAM
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+          rebar3-version: "3"
+          gleam-version: ${{ matrix.gleam }}
+
+      - name: Erlang (rebar3 + C NIF -Werror)
+        env:
+          SILICO_CPU_REQUIRE_NIF: "1"
+          CFLAGS: "-Werror"
+        run: |
+          rebar3 eunit
+          erl -noshell -pa _build/test/lib/silico_cpu/ebin -eval '
+            true = silico_cpu:nif_loaded(),
+            {ok, N} = silico_cpu:topology(#{method => nif}),
+            {ok, P} = silico_cpu:topology(#{method => pure_erlang}),
+            true = (maps:get(features, maps:get(isa, N)) =:= maps:get(features, maps:get(isa, P))),
+            true = (maps:get(cpu_ids, maps:get(affinity, N)) =:= maps:get(cpu_ids, maps:get(affinity, P))),
+            true = (maps:get(page_size, maps:get(memory, N)) =:= maps:get(page_size, maps:get(memory, P))),
+            {ok, Summary} = silico_cpu:format_topology(N),
+            io:format("~ts~n", [Summary]),
+            halt(0).
+          '
+
+      - name: Verify Linux aarch64 ELF page alignment
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          readelf -W -l priv/silico_cpu_nif.so | grep LOAD
+          readelf -W -l priv/silico_cpu_nif.so | awk '$1 == "LOAD" { if ($NF != "0x10000") exit 1 }'
+
+      - name: Erlang (rebar3 + SILICO_CPU_NO_NIF=1)
+        env:
+          SILICO_CPU_NO_NIF: "1"
+        run: |
+          rm -rf _build priv
+          rebar3 eunit
+          test ! -e priv/silico_cpu_nif.so
+          erl -noshell -pa _build/test/lib/silico_cpu/ebin -eval '
+            false = silico_cpu:nif_loaded(),
+            {ok, T} = silico_cpu:topology(),
+            pure_erlang = maps:get(method, maps:get(probe, T)),
+            halt(0).
+          '
+
+      - name: Elixir (mix + C NIF -Werror)
+        env:
+          MIX_ENV: test
+          SILICO_CPU_REQUIRE_NIF: "1"
+          CFLAGS: "-Werror"
+        run: |
+          rm -rf _build priv deps mix.lock
+          mix local.hex --force --if-missing
+          mix deps.get
+          mix test
+          mix run -e '
+            true = Silico.CPU.nif_loaded?()
+            {:ok, topo} = Silico.CPU.topology()
+            true = topo.probe.method == :nif
+          '
+
+      - name: Elixir (mix + SILICO_CPU_NO_NIF=1)
+        env:
+          MIX_ENV: test
+          SILICO_CPU_NO_NIF: "1"
+        run: |
+          mix test
+          mix run -e '
+            false = Silico.CPU.nif_loaded?()
+            {:ok, topo} = Silico.CPU.topology()
+            true = topo.probe.method == :pure_erlang
+          '
+
+      - name: Gleam (gleam test + docs)
+        if: matrix.gleam != ''
+        run: |
+          rm -rf _build priv build manifest.toml
+          gleam test
+          gleam docs build
+
+  quality:
+    name: Format, Docs, and Packaging
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up BEAM
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.18"
+          rebar3-version: "3"
+
+      - name: Check formatting and build ExDoc
+        run: |
+          mix local.hex --force --if-missing
+          mix format --check-formatted
+          mix deps.get
+          mix docs --warnings-as-errors
+
+      - name: Verify Hex package and downstream consumers
+        run: |
+          PKG_DIR="$(mktemp -d)"
+          mix hex.build --unpack -o "$PKG_DIR/silico_cpu"
+
+          # Consumer 1: Elixir app without :jason (zero required dependencies)
+          mkdir -p "$PKG_DIR/app_no_jason"
+          cat > "$PKG_DIR/app_no_jason/mix.exs" <<EOF
+          defmodule AppNoJason.MixProject do
+            use Mix.Project
+            def project, do: [app: :app_no_jason, version: "0.1.0", elixir: "~> 1.15", deps: [{:silico_cpu, path: "$PKG_DIR/silico_cpu"}]]
+          end
+          EOF
+          (cd "$PKG_DIR/app_no_jason" && mix deps.get && mix run -e '
+            false = Code.ensure_loaded?(Jason)
+            {:ok, topo} = Silico.CPU.topology()
+            true = topo.logical_cpus >= 1
+          ')
+
+          # Consumer 2: Elixir app with :jason (Jason.Encoder protocol)
+          mkdir -p "$PKG_DIR/app_with_jason"
+          cat > "$PKG_DIR/app_with_jason/mix.exs" <<EOF
+          defmodule AppWithJason.MixProject do
+            use Mix.Project
+            def project, do: [app: :app_with_jason, version: "0.1.0", elixir: "~> 1.15", deps: [{:silico_cpu, path: "$PKG_DIR/silico_cpu"}, {:jason, "~> 1.4"}]]
+          end
+          EOF
+          (cd "$PKG_DIR/app_with_jason" && mix deps.get && mix run -e '
+            {:ok, topo} = Silico.CPU.topology()
+            json = Jason.encode!(topo)
+            false = String.contains?(json, "raw_erlang")
+            true = Jason.decode!(json)["logical_cpus"] == topo.logical_cpus
+          ')
+
+          # Consumer 3: config :silico_cpu, nif: false + SILICO_CPU_NO_NIF=0 override
+          mkdir -p "$PKG_DIR/app_no_nif/config"
+          cat > "$PKG_DIR/app_no_nif/mix.exs" <<EOF
+          defmodule AppNoNif.MixProject do
+            use Mix.Project
+            def project, do: [app: :app_no_nif, version: "0.1.0", elixir: "~> 1.15", deps: [{:silico_cpu, path: "$PKG_DIR/silico_cpu"}]]
+          end
+          EOF
+          cat > "$PKG_DIR/app_no_nif/config/config.exs" <<EOF
+          import Config
+          config :silico_cpu, nif: false
+          EOF
+          (cd "$PKG_DIR/app_no_nif" && mix deps.get && mix run -e '
+            false = Silico.CPU.nif_loaded?()
+            {:ok, topo} = Silico.CPU.topology()
+            true = topo.probe.method == :pure_erlang
+          ')
+          (cd "$PKG_DIR/app_no_nif" && SILICO_CPU_NO_NIF=0 mix deps.compile silico_cpu --force && SILICO_CPU_NO_NIF=0 mix run -e '
+            true = Silico.CPU.nif_loaded?()
+            {:ok, topo} = Silico.CPU.topology()
+            true = topo.probe.method == :nif
+          ')
