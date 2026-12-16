@@ -146,7 +146,7 @@ defmodule Silico.CPU.Types do
   end
 
   defmodule ClockDomain do
-    @moduledoc "DVFS clock sharing domain (`cpufreq/related_cpus` on Linux)."
+    @moduledoc "DVFS clock sharing domain (`cpufreq/related_cpus` on Linux, `IOKit` `pmgr` on macOS)."
     @enforce_keys [:id]
     defstruct [:id, :min_freq_khz, :max_freq_khz, cpu_ids: []]
 

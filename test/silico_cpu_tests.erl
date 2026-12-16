@@ -174,6 +174,124 @@ darwin_three_cluster_super_perf_fixture_test() ->
     ?assertEqual(lists:seq(0, 5), maps:get(cpu_ids, Cl1)),
     ?assertEqual(lists:seq(6, 11), maps:get(cpu_ids, Cl2)).
 
+darwin_pmgr_and_intel_frequency_normalization_test() ->
+    %% 1. Three-cluster Apple Silicon with acc-clusters (exact cluster_id mapping)
+    Iokit3 =
+        [#{id => I, online => true, schedulable => true, cluster_id => 0, cluster_type => <<"M">>, die_id => 0} || I <- lists:seq(0, 5)] ++
+        [#{id => I, online => true, schedulable => true, cluster_id => 1, cluster_type => <<"M">>, die_id => 0} || I <- lists:seq(6, 11)] ++
+        [#{id => I, online => true, schedulable => true, cluster_id => 2, cluster_type => <<"P">>, die_id => 0} || I <- lists:seq(12, 17)],
+    Raw3 = #{
+        os => macos, arch => aarch64, endian => little, ptr_bits => 64,
+        logical_cpus => 18, physical_cores => 18, packages => 1,
+        page_size => 16384, cache_line_size => 128,
+        darwin_perf_levels => [
+            #{index => 0, name => <<"Super">>, physical_cores => 6, logical_cpus => 6, l2_bytes => 16777216, cpus_per_l2 => 6},
+            #{index => 1, name => <<"Performance">>, physical_cores => 12, logical_cpus => 12, l2_bytes => 8388608, cpus_per_l2 => 6}
+        ],
+        darwin_iokit_cpus => Iokit3,
+        darwin_pmgr_domains => [
+            #{cluster_id => 0, min_freq_khz => 1344000, max_freq_khz => 4380000},
+            #{cluster_id => 1, min_freq_khz => 1344000, max_freq_khz => 4380000},
+            #{cluster_id => 2, min_freq_khz => 1308000, max_freq_khz => 4608000}
+        ]
+    },
+    Topo3 = silico_cpu:normalize_raw(Raw3, nif),
+    T3 = maps:get(topology, Topo3),
+    [Pl3a, Pl3b] = maps:get(perf_levels, T3),
+    ?assertEqual(4608000, maps:get(max_freq_khz, Pl3a)),
+    ?assertEqual(4380000, maps:get(max_freq_khz, Pl3b)),
+    [Cd0, Cd1, Cd2] = maps:get(clock_domains, T3),
+    ?assertEqual(0, maps:get(id, Cd0)),
+    ?assertEqual(1308000, maps:get(min_freq_khz, Cd0)),
+    ?assertEqual(4608000, maps:get(max_freq_khz, Cd0)),
+    ?assertEqual(lists:seq(12, 17), maps:get(cpu_ids, Cd0)),
+    ?assertEqual(1, maps:get(id, Cd1)),
+    ?assertEqual(4380000, maps:get(max_freq_khz, Cd1)),
+    ?assertEqual(2, maps:get(id, Cd2)),
+    {ok, Cpu12} = silico_cpu:logical_cpu(Topo3, 12),
+    ?assertEqual(1308000, maps:get(min_freq_khz, Cpu12)),
+    ?assertEqual(4608000, maps:get(max_freq_khz, Cpu12)),
+    ?assertEqual(0, maps:get(clock_domain_id, Cpu12)),
+    {ok, Summary3} = silico_cpu:format_topology(Topo3),
+    ?assert(binary:match(Summary3, <<"max=4.61GHz">>) =/= nomatch),
+    ?assert(binary:match(Summary3, <<"max=4.38GHz">>) =/= nomatch),
+
+    %% 2. Two-cluster Apple Silicon with perf-domains only (no acc-clusters)
+    Iokit2 =
+        [#{id => I, online => true, schedulable => true, cluster_id => 0, cluster_type => <<"E">>, die_id => 0} || I <- lists:seq(0, 3)] ++
+        [#{id => I, online => true, schedulable => true, cluster_id => 1, cluster_type => <<"P">>, die_id => 0} || I <- lists:seq(4, 5)],
+    Raw2 = #{
+        os => macos, arch => aarch64, endian => little, ptr_bits => 64,
+        logical_cpus => 6, physical_cores => 6, packages => 1,
+        darwin_perf_levels => [
+            #{index => 0, name => <<"Performance">>, physical_cores => 2, logical_cpus => 2},
+            #{index => 1, name => <<"Efficiency">>, physical_cores => 4, logical_cpus => 4}
+        ],
+        darwin_iokit_cpus => Iokit2,
+        darwin_pmgr_domains => [
+            #{name => <<"ECPU">>, min_freq_khz => 816000, max_freq_khz => 2424000},
+            #{name => <<"PCPU">>, min_freq_khz => 744000, max_freq_khz => 4044000}
+        ]
+    },
+    Topo2 = silico_cpu:normalize_raw(Raw2, nif),
+    T2 = maps:get(topology, Topo2),
+    [Pl2a, Pl2b] = maps:get(perf_levels, T2),
+    ?assertEqual(4044000, maps:get(max_freq_khz, Pl2a)),
+    ?assertEqual(2424000, maps:get(max_freq_khz, Pl2b)),
+    ?assertEqual(2, length(maps:get(clock_domains, T2))),
+
+    %% 3. macOS VM without pmgr domains: frequencies cleanly omitted
+    RawVm = Raw2#{darwin_pmgr_domains => []},
+    TopoVm = silico_cpu:normalize_raw(RawVm, nif),
+    TVm = maps:get(topology, TopoVm),
+    ?assertEqual([], maps:get(clock_domains, TVm)),
+    [PlVm0, _] = maps:get(perf_levels, TVm),
+    ?assertNot(maps:is_key(max_freq_khz, PlVm0)),
+
+    %% 4. Intel Mac sysctl frequencies via pure-Erlang parser
+    SampleX86 = <<
+        "hw.pagesize: 4096\n"
+        "hw.logicalcpu: 8\n"
+        "hw.physicalcpu: 4\n"
+        "hw.packages: 1\n"
+        "hw.cpufrequency_min: 1200000000\n"
+        "hw.cpufrequency_max: 3800000000\n"
+    >>,
+    BeamX86 = #{os => macos, arch => x86_64, endian => little, ptr_bits => 64, logical_cpus => 8, physical_cores => 4},
+    {ok, ParsedX86} = silico_cpu_darwin_pure:parse_sysctl_output(SampleX86, BeamX86),
+    ?assertEqual(1200000, maps:get(darwin_cpu_min_freq_khz, ParsedX86)),
+    ?assertEqual(3800000, maps:get(darwin_cpu_max_freq_khz, ParsedX86)),
+    TopoX86 = silico_cpu:normalize_raw(ParsedX86, pure_erlang),
+    TX86 = maps:get(topology, TopoX86),
+    [PlX86] = maps:get(perf_levels, TX86),
+    ?assertEqual(3800000, maps:get(max_freq_khz, PlX86)),
+    [CdX86] = maps:get(clock_domains, TX86),
+    ?assertEqual(1200000, maps:get(min_freq_khz, CdX86)),
+    ?assertEqual(3800000, maps:get(max_freq_khz, CdX86)),
+
+    %% 5. Intel Mac nominal base clock (min == max) is not misreported as a DVFS range
+    SampleX86Flat = <<
+        "hw.pagesize: 4096\n"
+        "hw.logicalcpu: 8\n"
+        "hw.physicalcpu: 4\n"
+        "hw.cpufrequency_min: 2400000000\n"
+        "hw.cpufrequency_max: 2400000000\n"
+    >>,
+    {ok, ParsedX86Flat} = silico_cpu_darwin_pure:parse_sysctl_output(SampleX86Flat, BeamX86),
+    ?assertNot(maps:is_key(darwin_cpu_max_freq_khz, ParsedX86Flat)),
+
+    %% 6. Cluster type "S" must not invent frequencies by inheriting a "PCPU" domain
+    IokitS = [#{id => 0, online => true, schedulable => true, cluster_id => 0, cluster_type => <<"S">>, die_id => 0}],
+    RawS = #{
+        os => macos, arch => aarch64, endian => little, ptr_bits => 64,
+        logical_cpus => 1, physical_cores => 1, packages => 1,
+        darwin_perf_levels => [#{index => 0, name => <<"Super">>, physical_cores => 1, logical_cpus => 1}],
+        darwin_iokit_cpus => IokitS,
+        darwin_pmgr_domains => [#{name => <<"PCPU">>, min_freq_khz => 744000, max_freq_khz => 4044000}]
+    },
+    TopoS = silico_cpu:normalize_raw(RawS, nif),
+    ?assertEqual([], maps:get(clock_domains, maps:get(topology, TopoS))).
+
 linux_heterogeneous_prime_highest_id_ranking_test() ->
     MakeCpu = fun(Id, Cap, MaxF, Rel, Midr) ->
         #{id => Id, online => true, schedulable => true, package_id => 0, die_id => 0, cluster_id => 0, core_id => Id,

@@ -508,12 +508,12 @@ build_darwin_topology(Raw, PerfRaw0, _Arch, Memory) ->
     Packages = max(1, maps:get(packages, Raw, 1)),
     LineBytes = maps:get(cache_line_size, Memory, 128),
 
-    {Cpus, Clusters, PerfLevels, Caches0} =
+    {Cpus, Clusters, PerfLevels, Caches0, ClockDomains} =
         case IokitCpus of
             [_ | _] ->
-                reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes);
+                reconcile_darwin_iokit(IokitCpus, PerfRaw, Raw, LineBytes);
             [] ->
-                synthesize_darwin_from_perflevels(PerfRaw, LineBytes)
+                synthesize_darwin_from_perflevels(PerfRaw, Raw, LineBytes)
         end,
     Caches = maybe_append_darwin_l3(Caches0, Raw, Cpus, LineBytes),
 
@@ -528,13 +528,15 @@ build_darwin_topology(Raw, PerfRaw0, _Arch, Memory) ->
         perf_levels => PerfLevels,
         clusters => Clusters,
         caches => Caches,
-        clock_domains => [],
+        clock_domains => ClockDomains,
         numa_nodes => [],
         cpus => Cpus
     },
     {Topo, AffinityIds}.
 
-reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
+reconcile_darwin_iokit(IokitCpus, PerfRaw, Raw, LineBytes) ->
+    PmgrDomains = maps:get(darwin_pmgr_domains, Raw, []),
+    FallbackFreq = darwin_global_freq(Raw),
     %% Group IOKit CPUs by {die_id, cluster_id, cluster_type}
     ClusterGroups0 = group_by(
         fun(C) ->
@@ -561,7 +563,7 @@ reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
         fun({{DieId, ClId, CType}, Members}) ->
             Rank = maps:get(CType, TypeToRank, 0),
             CpuIds = lists:sort([maps:get(id, M) || M <- Members]),
-            {Rank, DieId, ClId, #{
+            {Rank, DieId, ClId, CType, #{
                 package_id => 0,
                 die_id => DieId,
                 perf_level_rank => Rank,
@@ -574,19 +576,41 @@ reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
         ClusterGroups0
     ),
     SortedRaw = lists:sort(
-        fun({R1, D1, C1, _}, {R2, D2, C2, _}) -> {R1, D1, C1} =< {R2, D2, C2} end,
+        fun({R1, D1, C1, _, _}, {R2, D2, C2, _, _}) -> {R1, D1, C1} =< {R2, D2, C2} end,
         RawClusters
     ),
-    {SortedClusters0, CpuToDenseCluster} = lists:foldl(
-        fun({_, _, _, Cl0}, {CAcc, MAcc}) ->
+    {SortedClusters0, CpuToDenseCluster, ClockDomainsRev, CpuFreqMap, _TypeCounts} = lists:foldl(
+        fun({_Rank, _DieId, RawClId, CType, Cl0}, {CAcc, MAcc, CdAcc, FreqAcc, TCnt}) ->
             DenseId = length(CAcc),
-            Cl = Cl0#{id => DenseId},
-            MAcc2 = lists:foldl(fun(CpuId, A) -> A#{CpuId => DenseId} end, MAcc, maps:get(cpu_ids, Cl)),
-            {CAcc ++ [Cl], MAcc2}
+            TypeIdx = maps:get(CType, TCnt, 0),
+            TCnt2 = TCnt#{CType => TypeIdx + 1},
+            CpuIds = maps:get(cpu_ids, Cl0),
+            {Cl1, CdAcc2, FreqAcc2} =
+                case match_darwin_cluster_freq(RawClId, CType, TypeIdx, PmgrDomains, FallbackFreq) of
+                    {MinK, MaxK} when MinK =/= undefined orelse MaxK =/= undefined ->
+                        DomId = length(CdAcc),
+                        Dom = #{
+                            id => DomId,
+                            cpu_ids => CpuIds,
+                            min_freq_khz => MinK,
+                            max_freq_khz => MaxK
+                        },
+                        FA2 = lists:foldl(
+                            fun(CpuId, A) -> A#{CpuId => {MinK, MaxK, DomId}} end,
+                            FreqAcc,
+                            CpuIds
+                        ),
+                        {Cl0#{id => DenseId, clock_domain_id => DomId}, [Dom | CdAcc], FA2};
+                    undefined ->
+                        {Cl0#{id => DenseId}, CdAcc, FreqAcc}
+                end,
+            MAcc2 = lists:foldl(fun(CpuId, A) -> A#{CpuId => DenseId} end, MAcc, CpuIds),
+            {CAcc ++ [Cl1], MAcc2, CdAcc2, FreqAcc2, TCnt2}
         end,
-        {[], #{}},
+        {[], #{}, [], #{}, #{}},
         SortedRaw
     ),
+    ClockDomains = lists:reverse(ClockDomainsRev),
 
     %% Build shared L2 caches per cluster using sysctl perflevel sizes
     {Caches, SortedClusters} = build_darwin_caches(SortedClusters0, PerfByRank, LineBytes),
@@ -604,6 +628,10 @@ reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
                 end,
                 SortedClusters
             )),
+            TierMaxFreq = max_defined([
+                element(2, maps:get(CpuId, CpuFreqMap, {undefined, undefined, undefined}))
+                || CpuId <- TierCpuIds
+            ]),
             Role = classify_darwin_role(Name, Rank, length(PerfRaw)),
             #{
                 rank => Rank,
@@ -611,7 +639,7 @@ reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
                 role => Role,
                 microarch => undefined,
                 capacity => undefined,
-                max_freq_khz => undefined,
+                max_freq_khz => TierMaxFreq,
                 physical_cores => maps:get(physical_cores, PM, length(TierCpuIds)),
                 logical_cpus => maps:get(logical_cpus, PM, length(TierCpuIds)),
                 cpu_ids => TierCpuIds,
@@ -630,6 +658,7 @@ reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
             Id = maps:get(id, M),
             CType = maps:get(cluster_type, M, <<"">>),
             Rank = maps:get(CType, TypeToRank, 0),
+            {MinK, MaxK, DomId} = maps:get(Id, CpuFreqMap, {undefined, undefined, undefined}),
             #{
                 id => Id,
                 online => maps:get(online, M, true),
@@ -642,24 +671,39 @@ reconcile_darwin_iokit(IokitCpus, PerfRaw, LineBytes) ->
                 perf_level_rank => Rank,
                 capacity => undefined,
                 microarch => undefined,
-                min_freq_khz => undefined,
-                max_freq_khz => undefined,
-                clock_domain_id => undefined
+                min_freq_khz => MinK,
+                max_freq_khz => MaxK,
+                clock_domain_id => DomId
             }
         end,
         IokitCpus
     ),
-    {Cpus, SortedClusters, PerfLevels, Caches}.
+    {Cpus, SortedClusters, PerfLevels, Caches, ClockDomains}.
 
-synthesize_darwin_from_perflevels(PerfRaw, LineBytes) ->
-    {CpusRev, ClsRev, PLevelsRev, _NextCpu, _NextCl} = lists:foldl(
-        fun({Rank, PM}, {CpuAcc, ClAcc, PlAcc, NextCpu, NextCl}) ->
+synthesize_darwin_from_perflevels(PerfRaw, Raw, LineBytes) ->
+    FallbackFreq = darwin_global_freq(Raw),
+    {CpusRev, ClsRev, PLevelsRev, CdRev, _NextCpu, _NextCl} = lists:foldl(
+        fun({Rank, PM}, {CpuAcc, ClAcc, PlAcc, CdAcc, NextCpu, NextCl}) ->
             NLog = max(1, maps:get(logical_cpus, PM, maps:get(physical_cores, PM, 1))),
             NPhys = max(1, maps:get(physical_cores, PM, NLog)),
             CpusPerL2 = max(1, maps:get(cpus_per_l2, PM, NLog)),
             Name = empty_to_undef(maps:get(name, PM, undefined)),
             Role = classify_darwin_role(Name, Rank, length(PerfRaw)),
             Ids = lists:seq(NextCpu, NextCpu + NLog - 1),
+            {MinK, MaxK, DomIdOpt, CdAcc2} =
+                case FallbackFreq of
+                    {FMin, FMax} when FMin =/= undefined orelse FMax =/= undefined ->
+                        DomId = length(CdAcc),
+                        Dom = #{
+                            id => DomId,
+                            cpu_ids => Ids,
+                            min_freq_khz => FMin,
+                            max_freq_khz => FMax
+                        },
+                        {FMin, FMax, DomId, [Dom | CdAcc]};
+                    undefined ->
+                        {undefined, undefined, undefined, CdAcc}
+                end,
             Chunks = chunk_list(Ids, CpusPerL2),
             {NewCls, NextCl2} = lists:mapfoldl(
                 fun(ChunkIds, ClId) ->
@@ -671,6 +715,7 @@ synthesize_darwin_from_perflevels(PerfRaw, LineBytes) ->
                         cluster_type => undefined,
                         cpu_ids => ChunkIds,
                         shared_cache_ids => [],
+                        clock_domain_id => DomIdOpt,
                         source => perf_level
                     },
                     {Cl, ClId + 1}
@@ -694,9 +739,9 @@ synthesize_darwin_from_perflevels(PerfRaw, LineBytes) ->
                             perf_level_rank => Rank,
                             capacity => undefined,
                             microarch => undefined,
-                            min_freq_khz => undefined,
-                            max_freq_khz => undefined,
-                            clock_domain_id => undefined
+                            min_freq_khz => MinK,
+                            max_freq_khz => MaxK,
+                            clock_domain_id => DomIdOpt
                         }
                         || Id <- maps:get(cpu_ids, Cl)
                     ]
@@ -709,7 +754,7 @@ synthesize_darwin_from_perflevels(PerfRaw, LineBytes) ->
                 role => Role,
                 microarch => undefined,
                 capacity => undefined,
-                max_freq_khz => undefined,
+                max_freq_khz => MaxK,
                 physical_cores => NPhys,
                 logical_cpus => NLog,
                 cpu_ids => Ids,
@@ -718,14 +763,114 @@ synthesize_darwin_from_perflevels(PerfRaw, LineBytes) ->
                 l2_bytes => maps:get(l2_bytes, PM, undefined),
                 cpus_per_l2 => maps:get(cpus_per_l2, PM, undefined)
             },
-            {lists:reverse(NewCpus) ++ CpuAcc, lists:reverse(NewCls) ++ ClAcc, [Pl | PlAcc], NextCpu + NLog, NextCl2}
+            {lists:reverse(NewCpus) ++ CpuAcc, lists:reverse(NewCls) ++ ClAcc, [Pl | PlAcc], CdAcc2, NextCpu + NLog, NextCl2}
         end,
-        {[], [], [], 0, 0},
+        {[], [], [], [], 0, 0},
         lists:zip(lists:seq(0, length(PerfRaw) - 1), PerfRaw)
     ),
     PerfByRank = maps:from_list(lists:zip(lists:seq(0, length(PerfRaw) - 1), PerfRaw)),
     {Caches, Clusters} = build_darwin_caches(lists:reverse(ClsRev), PerfByRank, LineBytes),
-    {lists:reverse(CpusRev), Clusters, lists:reverse(PLevelsRev), Caches}.
+    {lists:reverse(CpusRev), Clusters, lists:reverse(PLevelsRev), Caches, lists:reverse(CdRev)}.
+
+darwin_global_freq(Raw) ->
+    MinK = opt_pos_int(maps:get(darwin_cpu_min_freq_khz, Raw, undefined)),
+    MaxK = opt_pos_int(maps:get(darwin_cpu_max_freq_khz, Raw, undefined)),
+    case {MinK, MaxK} of
+        {undefined, undefined} -> undefined;
+        _ -> {MinK, MaxK}
+    end.
+
+opt_pos_int(V) when is_integer(V), V > 0 -> V;
+opt_pos_int(_) -> undefined.
+
+match_darwin_cluster_freq(RawClId, CType, TypeIdx, PmgrDomains, FallbackFreq) ->
+    case find_pmgr_by_cluster_id(RawClId, PmgrDomains) of
+        {ok, Freq} ->
+            Freq;
+        error ->
+            case find_pmgr_by_type(CType, TypeIdx, PmgrDomains) of
+                {ok, Freq} -> Freq;
+                error -> FallbackFreq
+            end
+    end.
+
+find_pmgr_by_cluster_id(_RawClId, []) ->
+    error;
+find_pmgr_by_cluster_id(RawClId, [#{cluster_id := RawClId} = D | _]) ->
+    extract_pmgr_freq(D);
+find_pmgr_by_cluster_id(RawClId, [_ | Rest]) ->
+    find_pmgr_by_cluster_id(RawClId, Rest).
+
+find_pmgr_by_type(CType, TypeIdx, PmgrDomains) ->
+    Prefixes =
+        case CType of
+            <<"E">> -> [<<"ECPU">>];
+            <<"M">> -> [<<"MCPU">>];
+            <<"P">> -> [<<"PCPU">>];
+            <<"S">> -> [<<"SCPU">>];
+            _ -> []
+        end,
+    case Prefixes of
+        [] ->
+            error;
+        _ ->
+            IdxBin = integer_to_binary(TypeIdx),
+            ExactTargets = [<<P/binary, IdxBin/binary>> || P <- Prefixes],
+            case find_pmgr_by_exact_names(ExactTargets, PmgrDomains) of
+                {ok, Freq} ->
+                    {ok, Freq};
+                error ->
+                    case find_pmgr_by_exact_names(Prefixes, PmgrDomains) of
+                        {ok, Freq} -> {ok, Freq};
+                        error -> find_pmgr_by_prefixes(Prefixes, PmgrDomains)
+                    end
+            end
+    end.
+
+find_pmgr_by_exact_names(_Targets, []) ->
+    error;
+find_pmgr_by_exact_names(Targets, [#{name := Name} = D | Rest]) ->
+    case lists:member(Name, Targets) of
+        true ->
+            case extract_pmgr_freq(D) of
+                {ok, _} = Ok -> Ok;
+                error -> find_pmgr_by_exact_names(Targets, Rest)
+            end;
+        false ->
+            find_pmgr_by_exact_names(Targets, Rest)
+    end;
+find_pmgr_by_exact_names(Targets, [_ | Rest]) ->
+    find_pmgr_by_exact_names(Targets, Rest).
+
+find_pmgr_by_prefixes(_Prefixes, []) ->
+    error;
+find_pmgr_by_prefixes(Prefixes, [#{name := Name} = D | Rest]) when is_binary(Name) ->
+    Matches = lists:any(
+        fun(P) ->
+            PLen = byte_size(P),
+            byte_size(Name) >= PLen andalso binary:part(Name, 0, PLen) =:= P
+        end,
+        Prefixes
+    ),
+    case Matches of
+        true ->
+            case extract_pmgr_freq(D) of
+                {ok, _} = Ok -> Ok;
+                error -> find_pmgr_by_prefixes(Prefixes, Rest)
+            end;
+        false ->
+            find_pmgr_by_prefixes(Prefixes, Rest)
+    end;
+find_pmgr_by_prefixes(Prefixes, [_ | Rest]) ->
+    find_pmgr_by_prefixes(Prefixes, Rest).
+
+extract_pmgr_freq(D) ->
+    MinK = opt_pos_int(maps:get(min_freq_khz, D, undefined)),
+    MaxK = opt_pos_int(maps:get(max_freq_khz, D, undefined)),
+    case {MinK, MaxK} of
+        {undefined, undefined} -> error;
+        _ -> {ok, {MinK, MaxK}}
+    end.
 
 build_darwin_caches(Clusters, PerfByRank, LineBytes) ->
     {CachesRev, UpdatedClusters, _NextId} = lists:foldl(
@@ -1284,6 +1429,11 @@ build_beam_or_flat_topology(Raw) ->
         end,
     PkgIds = lists:usort([maps:get(package_id, C, 0) || C <- BeamCpus0]),
     PkgToClusterId = maps:from_list(lists:zip(PkgIds, lists:seq(0, length(PkgIds) - 1))),
+    {FlatMinK, FlatMaxK, FlatDomId} =
+        case darwin_global_freq(Raw) of
+            {FMin, FMax} -> {FMin, FMax, 0};
+            undefined -> {undefined, undefined, undefined}
+        end,
     Cpus = lists:map(
         fun(C) ->
             Id = maps:get(id, C, 0),
@@ -1300,22 +1450,27 @@ build_beam_or_flat_topology(Raw) ->
                 perf_level_rank => 0,
                 capacity => undefined,
                 microarch => undefined,
-                min_freq_khz => undefined,
-                max_freq_khz => undefined,
-                clock_domain_id => undefined
+                min_freq_khz => FlatMinK,
+                max_freq_khz => FlatMaxK,
+                clock_domain_id => FlatDomId
             }
         end,
         BeamCpus0
     ),
     CpuIds = [maps:get(id, C) || C <- Cpus],
     PhysCores = maps:get(physical_cores, Raw, max(1, length(Cpus))),
+    ClockDomains =
+        case FlatDomId of
+            0 -> [#{id => 0, cpu_ids => CpuIds, min_freq_khz => FlatMinK, max_freq_khz => FlatMaxK}];
+            undefined -> []
+        end,
     PerfLevel = #{
         rank => 0,
         name => undefined,
         role => homogeneous,
         microarch => undefined,
         capacity => undefined,
-        max_freq_khz => undefined,
+        max_freq_khz => FlatMaxK,
         physical_cores => PhysCores,
         logical_cpus => length(Cpus),
         cpu_ids => CpuIds,
@@ -1336,7 +1491,7 @@ build_beam_or_flat_topology(Raw) ->
                 cluster_type => undefined,
                 cpu_ids => PkgCpuIds,
                 shared_cache_ids => [],
-                clock_domain_id => undefined,
+                clock_domain_id => FlatDomId,
                 source => beam_fallback
             }
         end,
@@ -1353,7 +1508,7 @@ build_beam_or_flat_topology(Raw) ->
         perf_levels => [PerfLevel],
         clusters => Clusters,
         caches => Caches,
-        clock_domains => [],
+        clock_domains => ClockDomains,
         numa_nodes => [],
         cpus => Cpus
     },

@@ -395,6 +395,178 @@ static ERL_NIF_TERM probe_macos_iokit_cpus(ErlNifEnv *env) {
     return list;
 }
 
+static int parse_pmgr_voltage_table_data(CFTypeRef ref, uint64_t *out_min_khz, uint64_t *out_max_khz) {
+    if (!ref || CFGetTypeID(ref) != CFDataGetTypeID()) return 0;
+    CFIndex len = CFDataGetLength((CFDataRef)ref);
+    if (len < 8 || len > 4096 || (len % 8) != 0) return 0;
+    const UInt8 *p = CFDataGetBytePtr((CFDataRef)ref);
+    if (!p) return 0;
+
+    size_t entries = (size_t)len / 8;
+    int seen_any = 0;
+    int unit_hz = -1; /* 1 = Hz, 0 = kHz */
+    uint32_t prev_raw = 0;
+    uint64_t min_khz = 0;
+    uint64_t max_khz = 0;
+
+    for (size_t i = 0; i < entries; i++) {
+        const UInt8 *rec = p + i * 8;
+        uint32_t raw_val = (uint32_t)rec[0]
+            | ((uint32_t)rec[1] << 8)
+            | ((uint32_t)rec[2] << 16)
+            | ((uint32_t)rec[3] << 24);
+        if (raw_val <= 1u) {
+            /* Skip idle/off or placeholder entries like (0, 125) or (1, mV). */
+            continue;
+        }
+        int entry_unit = -1;
+        if (raw_val >= 50000000u) {
+            entry_unit = 1; /* Hz: 50 MHz .. 4.294 GHz */
+        } else if (raw_val >= 50000u && raw_val <= 20000000u) {
+            entry_unit = 0; /* kHz: 50 MHz .. 20 GHz */
+        } else {
+            /* Values such as period/reciprocal divisors fall outside valid clock ranges. */
+            return 0;
+        }
+        if (unit_hz < 0) {
+            unit_hz = entry_unit;
+        } else if (unit_hz != entry_unit) {
+            return 0;
+        }
+        if (seen_any && raw_val < prev_raw) {
+            /* Reject non-monotonic (e.g. descending period) tables. */
+            return 0;
+        }
+        prev_raw = raw_val;
+        uint64_t khz = unit_hz ? ((uint64_t)raw_val / 1000ULL) : (uint64_t)raw_val;
+        if (!seen_any) {
+            min_khz = khz;
+            seen_any = 1;
+        }
+        max_khz = khz;
+    }
+
+    if (!seen_any || min_khz == 0 || max_khz < min_khz) return 0;
+    *out_min_khz = min_khz;
+    *out_max_khz = max_khz;
+    return 1;
+}
+
+static int parse_pmgr_voltage_states(
+    io_object_t pmgr,
+    unsigned int vs_idx,
+    uint64_t *out_min_khz,
+    uint64_t *out_max_khz
+) {
+    char key_buf[48];
+    const char *suffixes[2] = {"", "-sram"};
+    for (int s = 0; s < 2; s++) {
+        snprintf(key_buf, sizeof(key_buf), "voltage-states%u%s", vs_idx, suffixes[s]);
+        CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, key_buf, kCFStringEncodingASCII);
+        if (!key) continue;
+        CFTypeRef ref = IORegistryEntryCreateCFProperty(pmgr, key, kCFAllocatorDefault, 0);
+        CFRelease(key);
+        if (!ref) continue;
+        int ok = parse_pmgr_voltage_table_data(ref, out_min_khz, out_max_khz);
+        CFRelease(ref);
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+static int is_cpu_pmgr_domain_name(const char *name) {
+    return (strncmp(name, "ECPU", 4) == 0)
+        || (strncmp(name, "MCPU", 4) == 0)
+        || (strncmp(name, "PCPU", 4) == 0)
+        || (strncmp(name, "SCPU", 4) == 0);
+}
+
+static ERL_NIF_TERM probe_macos_pmgr_domains(ErlNifEnv *env, int *out_found_pmgr) {
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    *out_found_pmgr = 0;
+    CFMutableDictionaryRef matching = IOServiceNameMatching("pmgr");
+    if (!matching) return list;
+
+    io_object_t pmgr = IOServiceGetMatchingService(MACH_PORT_NULL, matching);
+    if (!pmgr) return list;
+    *out_found_pmgr = 1;
+
+    /* 1. Self-describing acc-clusters: 8-byte records {vs_idx, cluster_id, ...} */
+    CFTypeRef acc_ref = IORegistryEntryCreateCFProperty(pmgr, CFSTR("acc-clusters"), kCFAllocatorDefault, 0);
+    if (acc_ref && CFGetTypeID(acc_ref) == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)acc_ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)acc_ref);
+        if (p && len >= 8 && len <= 512 && (len % 8) == 0) {
+            size_t cnt = (size_t)len / 8;
+            for (size_t i = cnt; i > 0; i--) {
+                const UInt8 *rec = p + (i - 1) * 8;
+                unsigned int vs_idx = (unsigned int)rec[0];
+                unsigned int cl_id = (unsigned int)rec[1];
+                uint64_t min_khz = 0, max_khz = 0;
+                if (parse_pmgr_voltage_states(pmgr, vs_idx, &min_khz, &max_khz)) {
+                    ERL_NIF_TERM dm = enif_make_new_map(env);
+                    map_put(env, &dm, "cluster_id", enif_make_uint(env, cl_id));
+                    map_put(env, &dm, "min_freq_khz", enif_make_uint64(env, min_khz));
+                    map_put(env, &dm, "max_freq_khz", enif_make_uint64(env, max_khz));
+                    list = enif_make_list_cell(env, dm, list);
+                }
+            }
+        }
+    }
+
+    /* 2. Self-describing perf-domains: 28-byte records {vs_idx, ..., char name[16]} */
+    CFTypeRef pd_ref = IORegistryEntryCreateCFProperty(pmgr, CFSTR("perf-domains"), kCFAllocatorDefault, 0);
+    if (pd_ref && CFGetTypeID(pd_ref) == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)pd_ref);
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)pd_ref);
+        if (p && len >= 28 && len <= 4096 && (len % 28) == 0) {
+            size_t cnt = (size_t)len / 28;
+            for (size_t i = cnt; i > 0; i--) {
+                const UInt8 *rec = p + (i - 1) * 28;
+                unsigned int vs_idx = (unsigned int)rec[0];
+                char dname[17];
+                memcpy(dname, rec + 12, 16);
+                dname[16] = '\0';
+                if (!is_cpu_pmgr_domain_name(dname)) continue;
+                uint64_t min_khz = 0, max_khz = 0;
+                if (parse_pmgr_voltage_states(pmgr, vs_idx, &min_khz, &max_khz)) {
+                    ERL_NIF_TERM dm = enif_make_new_map(env);
+                    map_put(env, &dm, "name", make_bin(env, dname));
+                    map_put(env, &dm, "min_freq_khz", enif_make_uint64(env, min_khz));
+                    map_put(env, &dm, "max_freq_khz", enif_make_uint64(env, max_khz));
+                    list = enif_make_list_cell(env, dm, list);
+                }
+            }
+        }
+    }
+
+    /* 3. Legacy fallback ONLY when neither acc-clusters nor perf-domains properties exist */
+    if (acc_ref == NULL && pd_ref == NULL) {
+        static const struct {
+            unsigned int vs_idx;
+            const char *name;
+        } legacy_domains[2] = {
+            {5u, "PCPU"},
+            {1u, "ECPU"}
+        };
+        for (int i = 0; i < 2; i++) {
+            uint64_t min_khz = 0, max_khz = 0;
+            if (parse_pmgr_voltage_states(pmgr, legacy_domains[i].vs_idx, &min_khz, &max_khz)) {
+                ERL_NIF_TERM dm = enif_make_new_map(env);
+                map_put(env, &dm, "name", make_bin(env, legacy_domains[i].name));
+                map_put(env, &dm, "min_freq_khz", enif_make_uint64(env, min_khz));
+                map_put(env, &dm, "max_freq_khz", enif_make_uint64(env, max_khz));
+                list = enif_make_list_cell(env, dm, list);
+            }
+        }
+    }
+
+    if (acc_ref) CFRelease(acc_ref);
+    if (pd_ref) CFRelease(pd_ref);
+    IOObjectRelease(pmgr);
+    return list;
+}
+
 static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
     ERL_NIF_TERM root = enif_make_new_map(env);
     map_put(env, &root, "os", make_host_os(env));
@@ -454,6 +626,21 @@ static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
     }
     map_put(env, &root, "darwin_perf_levels", perf_list);
     map_put(env, &root, "darwin_iokit_cpus", probe_macos_iokit_cpus(env));
+    {
+        int found_pmgr = 0;
+        ERL_NIF_TERM pmgr_domains = probe_macos_pmgr_domains(env, &found_pmgr);
+        map_put(env, &root, "darwin_pmgr_domains", pmgr_domains);
+        if (!found_pmgr) {
+            /* Intel Macs expose a genuine DVFS range only when min < max; when min == max
+               macOS only reports nominal base clock rather than boost/turbo frequency. */
+            uint64_t fmin = 0, fmax = 0;
+            if (sysctl_u64("hw.cpufrequency_min", &fmin) && sysctl_u64("hw.cpufrequency_max", &fmax)
+                && fmin >= 50000000ULL && (fmax / 1000ULL) > (fmin / 1000ULL)) {
+                map_put(env, &root, "darwin_cpu_min_freq_khz", enif_make_uint64(env, fmin / 1000ULL));
+                map_put(env, &root, "darwin_cpu_max_freq_khz", enif_make_uint64(env, fmax / 1000ULL));
+            }
+        }
+    }
 
     /* ISA feature flags */
 #if defined(__aarch64__)

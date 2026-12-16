@@ -65,6 +65,8 @@ exec_sysctl() ->
         "hw.l1dcachesize",
         "hw.l2cachesize",
         "hw.l3cachesize",
+        "hw.cpufrequency_min",
+        "hw.cpufrequency_max",
         "machdep.cpu.brand_string",
         "machdep.cpu.vendor",
         "machdep.cpu.features",
@@ -167,7 +169,16 @@ parse_sysctl_output(Bin, BeamBase) when is_binary(Bin), is_map(BeamBase) ->
     Base7 = maybe_put(Base6, l2_bytes, kv_opt_pos_int(KV, <<"hw.l2cachesize">>)),
     Base8 = maybe_put(Base7, l3_bytes, kv_opt_pos_int(KV, <<"hw.l3cachesize">>)),
     Base9 = maybe_put(Base8, sme_svl_bits, SmeSvl),
-    {ok, Base9}.
+    MinKhz = hz_to_khz(kv_opt_pos_int(KV, <<"hw.cpufrequency_min">>)),
+    MaxKhz = hz_to_khz(kv_opt_pos_int(KV, <<"hw.cpufrequency_max">>)),
+    Base10 =
+        case {MinKhz, MaxKhz} of
+            {MinK, MaxK} when is_integer(MinK), is_integer(MaxK), MaxK > MinK ->
+                Base9#{darwin_cpu_min_freq_khz => MinK, darwin_cpu_max_freq_khz => MaxK};
+            _ ->
+                Base9
+        end,
+    {ok, Base10}.
 
 parse_kv(Bin) ->
     Lines = binary:split(Bin, <<"\n">>, [global, trim_all]),
@@ -333,6 +344,11 @@ kv_opt_pos_int(KV, Key) ->
 
 trim_bin(Bin) ->
     list_to_binary(string:trim(binary_to_list(Bin))).
+
+hz_to_khz(V) when is_integer(V), V >= 50000000 ->
+    V div 1000;
+hz_to_khz(_) ->
+    undefined.
 
 maybe_put(Map, _Key, undefined) -> Map;
 maybe_put(Map, Key, Val) -> Map#{Key => Val}.

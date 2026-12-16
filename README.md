@@ -15,8 +15,8 @@ Silico.CPU (macos/aarch64, method=nif)
   CPUs:     logical=6, physical=6, hybrid=true
   Affinity: cpus=[0-5], model=qos_tiers
   Perf Levels (fastest-first):
-    [0] Performance (performance) cpus=[4-5] phys=2 L2=16MiB
-    [1] Efficiency (efficiency) cpus=[0-3] phys=4 L2=4MiB
+    [0] Performance (performance) cpus=[4-5] phys=2 max=4.04GHz L2=16MiB
+    [1] Efficiency (efficiency) cpus=[0-3] phys=4 max=2.42GHz L2=4MiB
   Clusters:
     cluster 0 (tier=0 die=0 type=P src=iokit): cpus=[4-5]
     cluster 1 (tier=1 die=0 type=E src=iokit): cpus=[0-3]
@@ -68,7 +68,7 @@ iex> Silico.CPU.topology()
        role: :performance,
        microarch: nil,
        capacity: nil,
-       max_freq_khz: nil,
+       max_freq_khz: 4044000,
        physical_cores: 2,
        logical_cpus: 2,
        l1i_bytes: 196608,
@@ -83,7 +83,7 @@ iex> Silico.CPU.topology()
        role: :efficiency,
        microarch: nil,
        capacity: nil,
-       max_freq_khz: nil,
+       max_freq_khz: 2424000,
        physical_cores: 4,
        logical_cpus: 4,
        l1i_bytes: 131072,
@@ -100,7 +100,7 @@ iex> Silico.CPU.topology()
        die_id: 0,
        perf_level_rank: 0,
        cluster_type: "P",
-       clock_domain_id: nil,
+       clock_domain_id: 0,
        source: :iokit,
        cpu_ids: [4, 5],
        shared_cache_ids: [0]
@@ -111,7 +111,7 @@ iex> Silico.CPU.topology()
        die_id: 0,
        perf_level_rank: 1,
        cluster_type: "E",
-       clock_domain_id: nil,
+       clock_domain_id: 1,
        source: :iokit,
        cpu_ids: [0, 1, 2, 3],
        shared_cache_ids: [1]
@@ -135,7 +135,20 @@ iex> Silico.CPU.topology()
        shared_cpu_ids: [0, 1, 2, 3]
      }
    ],
-   clock_domains: [],
+   clock_domains: [
+     %Silico.CPU.Types.ClockDomain{
+       id: 0,
+       min_freq_khz: 744000,
+       max_freq_khz: 4044000,
+       cpu_ids: [4, 5]
+     },
+     %Silico.CPU.Types.ClockDomain{
+       id: 1,
+       min_freq_khz: 816000,
+       max_freq_khz: 2424000,
+       cpu_ids: [0, 1, 2, 3]
+     }
+   ],
    numa_nodes: [],
    cpus: [
      %Silico.CPU.Types.LogicalCPU{
@@ -151,9 +164,9 @@ iex> Silico.CPU.topology()
        capacity: nil,
        microarch: nil,
        midr: nil,
-       min_freq_khz: nil,
-       max_freq_khz: nil,
-       clock_domain_id: nil
+       min_freq_khz: 816000,
+       max_freq_khz: 2424000,
+       clock_domain_id: 1
      },
      %Silico.CPU.Types.LogicalCPU{
        id: 1,
@@ -168,9 +181,9 @@ iex> Silico.CPU.topology()
        capacity: nil,
        microarch: nil,
        midr: nil,
-       min_freq_khz: nil,
-       max_freq_khz: nil,
-       clock_domain_id: nil
+       min_freq_khz: 816000,
+       max_freq_khz: 2424000,
+       clock_domain_id: 1
      },
      %Silico.CPU.Types.LogicalCPU{
        id: 2,
@@ -185,9 +198,9 @@ iex> Silico.CPU.topology()
        capacity: nil,
        microarch: nil,
        midr: nil,
-       min_freq_khz: nil,
-       max_freq_khz: nil,
-       clock_domain_id: nil
+       min_freq_khz: 816000,
+       max_freq_khz: 2424000,
+       clock_domain_id: 1
      },
      %Silico.CPU.Types.LogicalCPU{
        id: 3,
@@ -202,9 +215,9 @@ iex> Silico.CPU.topology()
        capacity: nil,
        microarch: nil,
        midr: nil,
-       min_freq_khz: nil,
-       max_freq_khz: nil,
-       clock_domain_id: nil
+       min_freq_khz: 816000,
+       max_freq_khz: 2424000,
+       clock_domain_id: 1
      },
      %Silico.CPU.Types.LogicalCPU{
        id: 4,
@@ -219,9 +232,9 @@ iex> Silico.CPU.topology()
        capacity: nil,
        microarch: nil,
        midr: nil,
-       min_freq_khz: nil,
-       max_freq_khz: nil,
-       clock_domain_id: nil
+       min_freq_khz: 744000,
+       max_freq_khz: 4044000,
+       clock_domain_id: 0
      },
      %Silico.CPU.Types.LogicalCPU{
        id: 5,
@@ -236,9 +249,9 @@ iex> Silico.CPU.topology()
        capacity: nil,
        microarch: nil,
        midr: nil,
-       min_freq_khz: nil,
-       max_freq_khz: nil,
-       clock_domain_id: nil
+       min_freq_khz: 744000,
+       max_freq_khz: 4044000,
+       clock_domain_id: 0
      }
    ],
    ...
@@ -254,7 +267,7 @@ iex> Silico.CPU.topology()
 ```elixir
 # mix.exs
 def deps do
-  [{:silico_cpu, "~> 0.1.0"}]
+  [{:silico_cpu, "~> 0.1.1"}]
 end
 ```
 
@@ -277,7 +290,7 @@ json = Jason.encode!(topo)                             # also supports Elixir 1.
 
 ```erlang
 %% rebar.config
-{deps, [{silico_cpu, "0.1.0"}]}.
+{deps, [{silico_cpu, "0.1.1"}]}.
 ```
 
 ```erlang
@@ -323,7 +336,7 @@ pub fn inspect() {
 ## What It Probes
 
 - **Performance tiers (`perf_levels`)**: ranked fastest-first (`rank: 0` is fastest), grouped by hardware core class rather than per-core boost jitter.
-- **Clusters, caches, and clock domains (`clusters`, `caches`, `clock_domains`)**: `IOKit` sub-clusters on macOS; Linux `sysfs` topology clusters, DVFS `related_cpus` domains, and shared caches.
+- **Clusters, caches, and clock domains (`clusters`, `caches`, `clock_domains`)**: `IOKit` sub-clusters and `pmgr` DVFS clock domains on macOS; Linux `sysfs` topology clusters, DVFS `related_cpus` domains, and shared caches.
 - **ISA (`isa`)**: cumulative architecture `profile`, cross-core safe `features`, separate `vendor_extensions`, SIMD width (`vlen_bits`), and SME streaming width (`sme_svl_bits`).
 - **Memory (`memory`)**: kernel page size, cache line size, and memory model (`weak` / `tso`).
 - **Affinity and quotas (`affinity`)**: schedulable process affinity CPUs intersected with online CPUs and `cpuset`, Linux cgroup v2/v1 CPU quota, OS scheduling model, and BEAM scheduler counts.

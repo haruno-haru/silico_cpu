@@ -2,6 +2,12 @@
 
 All notable changes to `silico_cpu` are documented in this file.
 
+## [0.1.1] - 2026-12-16
+
+### Added
+- macOS Apple Silicon DVFS CPU min/max frequency and clock-domain detection via IOKit `pmgr` (`acc-clusters`, `perf-domains`, and `voltage-states*` / `voltage-states*-sram`, supporting both Hz and kHz encodings across generations while gracefully omitting frequencies inside macOS VMs).
+- macOS Intel `hw.cpufrequency_min` / `hw.cpufrequency_max` frequency detection in both the C11 NIF and pure-Erlang `sysctl` probes.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added
