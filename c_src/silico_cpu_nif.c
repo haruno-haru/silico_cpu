@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -21,10 +23,12 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#if defined(__aarch64__)
 #include <sys/auxv.h>
 #include <sys/prctl.h>
+#endif
 #include <sys/syscall.h>
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
 #include <gnu/libc-version.h>
 #endif
 #endif
@@ -1272,7 +1276,7 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     map_put(env, &root, "endian", make_host_endian(env));
     map_put(env, &root, "ptr_bits", enif_make_uint64(env, (uint64_t)(sizeof(void *) * 8)));
 
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
     char abi_buf[64];
     snprintf(abi_buf, sizeof(abi_buf), "gnu%s", gnu_get_libc_version());
     map_put(env, &root, "libc_abi", make_bin(env, abi_buf));
@@ -1525,6 +1529,7 @@ static ERL_NIF_TERM nif_is_loaded(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
 }
 
 static ERL_NIF_TERM nif_probe_raw(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argv;
     if (argc != 0) return enif_make_badarg(env);
 #if defined(__APPLE__)
     return probe_macos(env);

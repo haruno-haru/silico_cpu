@@ -617,6 +617,9 @@ current_env() ->
         base_url => env_str("SILICO_CPU_PREBUILT_BASE_URL"),
         cache_dir => env_str("SILICO_CPU_PREBUILT_CACHE_DIR"),
         crosscompile => env_str("CROSSCOMPILE"),
+        nerves_sdk_sysroot => env_str("NERVES_SDK_SYSROOT"),
+        nerves_system => env_str("NERVES_SYSTEM"),
+        rebar_target_arch => env_str("REBAR_TARGET_ARCH"),
         mix_target => env_str("MIX_TARGET"),
         rebar_target => env_str("REBAR_TARGET"),
         https_proxy => first_nonempty([env_str("HTTPS_PROXY"), env_str("https_proxy")]),
@@ -628,9 +631,15 @@ current_env() ->
 -spec is_cross_compiling(map()) -> boolean().
 is_cross_compiling(Env) ->
     Cross = string:trim(maps:get(crosscompile, Env, "")),
+    NervesSysroot = string:trim(maps:get(nerves_sdk_sysroot, Env, "")),
+    NervesSystem = string:trim(maps:get(nerves_system, Env, "")),
+    RebarTargetArch = string:trim(maps:get(rebar_target_arch, Env, "")),
     MixT = string:lowercase(string:trim(maps:get(mix_target, Env, ""))),
     RebarT = string:lowercase(string:trim(maps:get(rebar_target, Env, ""))),
     Cross =/= "" orelse
+        NervesSysroot =/= "" orelse
+        NervesSystem =/= "" orelse
+        RebarTargetArch =/= "" orelse
         (MixT =/= "" andalso MixT =/= "host") orelse
         (RebarT =/= "" andalso RebarT =/= "host").
 

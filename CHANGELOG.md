@@ -8,6 +8,9 @@ All notable changes to `silico_cpu` are documented in this file.
 - macOS Apple Silicon DVFS CPU min/max frequency and clock-domain detection via IOKit `pmgr` (`acc-clusters`, `perf-domains`, and `voltage-states*` / `voltage-states*-sram`, supporting both Hz and kHz encodings across generations while gracefully omitting frequencies inside macOS VMs).
 - macOS Intel `hw.cpufrequency_min` / `hw.cpufrequency_max` frequency detection in both the C11 NIF and pure-Erlang `sysctl` probes.
 
+### Fixed
+- Cross-compilation support for Nerves and Buildroot toolchains: detect target OS/arch from `$(CC) -dumpmachine`, resolve `CROSSCOMPILE` prefixes with or without a trailing hyphen, forward `CPPFLAGS`/`CFLAGS`/`LDFLAGS`/`ERL_CFLAGS`/`NERVES_SDK_SYSROOT`, skip host prebuilt downloads during cross-builds, and align 64-bit Linux ELF `PT_LOAD` segments to 64 KiB for 4 KiB / 16 KiB / 64 KiB page-size kernels.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added

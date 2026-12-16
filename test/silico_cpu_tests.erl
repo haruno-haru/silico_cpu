@@ -800,10 +800,13 @@ prebuilt_nif_fetcher_test() ->
             ?assertEqual(true, fetch_nif:host_bypassed("anything.example", "*")),
             ?assertEqual(false, fetch_nif:host_bypassed("github.com", "gitlab.com,internal.local")),
 
-            %% Cross-compilation guard
+            %% Cross-compilation guard (including Nerves environment variables)
             ?assertEqual(false, fetch_nif:is_cross_compiling(#{})),
             ?assertEqual(false, fetch_nif:is_cross_compiling(#{mix_target => "host"})),
             ?assertEqual(true, fetch_nif:is_cross_compiling(#{crosscompile => "aarch64-linux-gnu-"})),
+            ?assertEqual(true, fetch_nif:is_cross_compiling(#{nerves_sdk_sysroot => "/opt/nerves/sysroot"})),
+            ?assertEqual(true, fetch_nif:is_cross_compiling(#{nerves_system => "/opt/nerves/system"})),
+            ?assertEqual(true, fetch_nif:is_cross_compiling(#{rebar_target_arch => "aarch64-nerves-linux-gnu"})),
             ?assertEqual(true, fetch_nif:is_cross_compiling(#{mix_target => "rpi5"})),
             ?assertEqual(true, fetch_nif:is_cross_compiling(#{rebar_target => "wasm32"})),
 
@@ -913,7 +916,7 @@ run_live_fetch_e2e(TarGzBin, ExpectedSo) ->
                 restore_env("SILICO_CPU_PREBUILT_BASE_URL", OldBase),
                 restore_env("SILICO_CPU_PREBUILT_CACHE_DIR", OldCache),
                 restore_env("SILICO_CPU_BUILD_FROM_SOURCE", OldBuild),
-                catch stop_test_http_server(ListenSock, ServerPid),
+                try stop_test_http_server(ListenSock, ServerPid) catch _:_ -> ok end,
                 _ = file:del_dir_r(WorkDir)
             end;
         {error, _} ->
@@ -927,8 +930,8 @@ start_test_http_server(Filename, Body) ->
     {LSock, Port, Pid}.
 
 stop_test_http_server(LSock, Pid) ->
-    _ = catch gen_tcp:close(LSock),
-    _ = catch exit(Pid, kill),
+    try gen_tcp:close(LSock) catch _:_ -> ok end,
+    try exit(Pid, kill) catch _:_ -> ok end,
     ok.
 
 accept_loop(LSock, Port, Filename, Body) ->
@@ -1008,6 +1011,6 @@ collect_exit(Port) ->
         {Port, {data, _}} -> collect_exit(Port);
         {Port, {exit_status, Status}} -> Status
     after 5000 ->
-        catch erlang:port_close(Port),
+        try erlang:port_close(Port) catch _:_ -> ok end,
         timeout
     end.

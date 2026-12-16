@@ -112,7 +112,7 @@ collect_port(Port, Acc) ->
         {Port, {exit_status, Status}} ->
             {error, {sysctl_exit, Status}}
     after ?SYSCTL_TIMEOUT_MS ->
-        catch erlang:port_close(Port),
+        try erlang:port_close(Port) catch _:_ -> ok end,
         {error, sysctl_timeout}
     end.
 
