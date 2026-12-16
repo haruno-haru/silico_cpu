@@ -2,6 +2,18 @@
 
 All notable changes to `silico_cpu` are documented in this file.
 
+## [0.1.2] - 2026-12-16
+
+### Added
+- Support for Intel 3-tier hybrid PMU low-power core lists (`/sys/devices/cpu_lowpower/cpus`) alongside `cpu_core` and `cpu_atom`.
+- Shared L3 cache cluster grouping (`sysfs_cache`) on Linux when `topology/cluster_id` is absent or invalid and DVFS policies are per-CPU (such as multi-CCD `amd-pstate` systems).
+
+### Fixed
+- Linux `>= 6.13` `x86_64` `cpu_capacity` handling: always group `x86_64` performance tiers by architectural signals (`core_hint`, `microarch`, L2/L3 cache sizes) instead of collapsing asymmetric-cache CPUs on uniform `1024` capacity or splitting homogeneous CPUs on ITMT favored-core capacity jitter.
+- Filter invalid Linux topology sentinel IDs (`0xffff` / `0xffffffff`), prevent per-CPU DVFS policies (`amd-pstate` / `intel_pstate`) from creating one cluster per logical CPU, and omit per-cluster `clock_domain_id` when cluster CPUs do not share a single clock domain.
+- Gate `x86_64` `avx10` on OS AVX-512 state (`XCR0[7:5]`) plus CPUID leaf `0x24`, gate macOS `avx512*` sub-features on `hw.optional.avx512f`, avoid fabricating `vlen_bits = 128` under Rosetta or when ARM64 `prctl(PR_SVE_GET_VL)` fails, and add `/sys/devices/system/cpu/online` fallback in the C NIF.
+- Populate `numa_nodes` in pure BEAM / flat topologies, prefer `logical_processors_available` over `logical_processors_online`, pair hyper-threaded `core_id`s in macOS flat synthesis, and fix hybrid `hint_priority` ordering (`p_core > arm > e_core > lp_e_core`).
+
 ## [0.1.1] - 2026-12-16
 
 ### Added

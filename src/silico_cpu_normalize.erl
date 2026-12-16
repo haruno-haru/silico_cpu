@@ -723,6 +723,11 @@ synthesize_darwin_from_perflevels(PerfRaw, Raw, LineBytes) ->
                 NextCl,
                 Chunks
             ),
+            ThreadsPerCore =
+                case NPhys > 0 andalso NLog > NPhys andalso (NLog rem NPhys) =:= 0 of
+                    true -> NLog div NPhys;
+                    false -> 1
+                end,
             NewCpus = lists:flatmap(
                 fun(Cl) ->
                     ClId = maps:get(id, Cl),
@@ -734,7 +739,11 @@ synthesize_darwin_from_perflevels(PerfRaw, Raw, LineBytes) ->
                             package_id => 0,
                             die_id => 0,
                             cluster_id => ClId,
-                            core_id => Id,
+                            core_id =>
+                                case ThreadsPerCore > 1 of
+                                    true -> NextCpu + ((Id - NextCpu) div ThreadsPerCore);
+                                    false -> Id
+                                end,
                             numa_node => undefined,
                             perf_level_rank => Rank,
                             capacity => undefined,
@@ -944,6 +953,7 @@ build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
     LinuxCpus = lists:sort(fun(A, B) -> maps:get(id, A, 0) =< maps:get(id, B, 0) end, LinuxCpus0),
     IntelCoreSet = sets:from_list(maps:get(intel_core_cpu_ids, Raw, [])),
     IntelAtomSet = sets:from_list(maps:get(intel_atom_cpu_ids, Raw, [])),
+    IntelLowPowerSet = sets:from_list(maps:get(intel_lowpower_cpu_ids, Raw, [])),
     ProcPerCpu = maps:get(per_cpu, ProcInfo, #{}),
     NumaNodes = maps:get(numa_nodes, Raw, []),
     CpuToNuma = build_cpu_to_numa(NumaNodes),
@@ -954,7 +964,7 @@ build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
             Id = maps:get(id, C),
             PInfo = maps:get(Id, ProcPerCpu, #{}),
             Midr = maps:get(midr, C, maps:get(midr, PInfo, undefined)),
-            {Microarch, CoreHint} = infer_linux_microarch(Arch, Id, Midr, IntelCoreSet, IntelAtomSet),
+            {Microarch, CoreHint} = infer_linux_microarch(Arch, Id, Midr, IntelCoreSet, IntelAtomSet, IntelLowPowerSet),
             C1 = C#{
                 microarch => Microarch,
                 core_hint => CoreHint,
@@ -1054,15 +1064,16 @@ build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
     },
     {Topo, AffinityIds}.
 
-infer_linux_microarch(aarch64, _Id, Midr, _CoreSet, _AtomSet) when is_integer(Midr), Midr > 0 ->
+infer_linux_microarch(aarch64, _Id, Midr, _CoreSet, _AtomSet, _LpSet) when is_integer(Midr), Midr > 0 ->
     {decode_midr(Midr), arm};
-infer_linux_microarch(x86_64, Id, _Midr, CoreSet, AtomSet) ->
-    case {sets:is_element(Id, CoreSet), sets:is_element(Id, AtomSet)} of
-        {true, _} -> {undefined, p_core};
-        {_, true} -> {undefined, e_core};
+infer_linux_microarch(x86_64, Id, _Midr, CoreSet, AtomSet, LpSet) ->
+    case {sets:is_element(Id, CoreSet), sets:is_element(Id, AtomSet), sets:is_element(Id, LpSet)} of
+        {true, _, _} -> {undefined, p_core};
+        {_, true, _} -> {undefined, e_core};
+        {_, _, true} -> {undefined, lp_e_core};
         _ -> {undefined, unknown}
     end;
-infer_linux_microarch(_, _, _, _, _) ->
+infer_linux_microarch(_, _, _, _, _, _) ->
     {undefined, unknown}.
 
 build_cpu_to_numa(NumaNodes) ->
@@ -1166,8 +1177,10 @@ build_clock_domains(Cpus) ->
 
 build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
     %% Avoid splitting homogeneous CPUs on per-core boost jitter (Intel Turbo Boost Max 3.0 /
-    %% AMD preferred-core CPPC) or a single offline SMT sibling. Group by architectural signals:
-    %% - x86_64: {core_hint, microarch, l2_size, l3_size}
+    %% AMD preferred-core CPPC / Linux >= 6.13 x86 cpu_capacity ITMT values) or a single offline
+    %% SMT sibling. Group by architectural signals:
+    %% - x86_64: ALWAYS {core_hint, microarch, l2_size, l3_size} (Linux >= 6.13 exposes x86
+    %%   cpu_capacity as uniform 1024 on AMD/SMT-Intel or ITMT-jittered on non-SMT Intel)
     %% - ARM/other with EAS capacity: {capacity, microarch, core_hint}
     %% - ARM/other without EAS capacity: {microarch, core_hint, l2_size, clock_domain_max_freq}
     HasAnyCapacity = lists:any(fun(C) -> maps:get(capacity, C, undefined) =/= undefined end, Cpus),
@@ -1183,7 +1196,7 @@ build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
             {_L1I, _L1D, L2Sz, _L2Share} = extract_tier_caches([Id], Caches),
             L3Sz = extract_cpu_l3_size(Id, Caches),
             case {Arch, HasAnyCapacity} of
-                {x86_64, false} ->
+                {x86_64, _} ->
                     {Hint, Microarch, L2Sz, L3Sz};
                 {_, true} ->
                     {maps:get(capacity, C, undefined), Microarch, Hint};
@@ -1195,7 +1208,7 @@ build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
         end,
         Cpus
     ),
-    %% Rank groups fastest-first using group-level capacity, max frequency, CPPC perf, and hint.
+    %% Rank groups fastest-first using group-level capacity, max frequency, CPPC perf, hint, and cache size.
     Annotated = lists:map(
         fun({_GroupKey, Members}) ->
             Cap = max_defined([maps:get(capacity, M, undefined) || M <- Members]),
@@ -1203,7 +1216,18 @@ build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
             Cppc = max_defined([maps:get(cppc_highest_perf, M, undefined) || M <- Members]),
             Microarch = first_defined([maps:get(microarch, M, undefined) || M <- Members]),
             Hint = maps:get(core_hint, hd(Members), unknown),
-            SortKey = {undef_zero(Cap), undef_zero(Freq), undef_zero(Cppc), hint_priority(Hint), length(Members)},
+            SampleId = maps:get(id, hd(Members)),
+            {_L1I0, _L1D0, L2Sz0, _} = extract_tier_caches([SampleId], Caches),
+            L3Sz0 = extract_cpu_l3_size(SampleId, Caches),
+            SortKey = {
+                undef_zero(Cap),
+                undef_zero(Freq),
+                undef_zero(Cppc),
+                hint_priority(Hint),
+                undef_zero(L3Sz0),
+                undef_zero(L2Sz0),
+                length(Members)
+            },
             {SortKey, #{capacity => Cap, max_freq_khz => Freq, microarch => Microarch, core_hint => Hint}, Members}
         end,
         Groups0
@@ -1240,14 +1264,16 @@ build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
     ),
     {Levels, CpuToRank}.
 
-hint_priority(p_core) -> 3;
-hint_priority(arm) -> 2;
-hint_priority(unknown) -> 1;
-hint_priority(e_core) -> 0.
+hint_priority(p_core) -> 4;
+hint_priority(arm) -> 3;
+hint_priority(e_core) -> 2;
+hint_priority(lp_e_core) -> 1;
+hint_priority(unknown) -> 0.
 
 classify_linux_role(_Rank, 1, _Cap, _Hint) -> homogeneous;
 classify_linux_role(_Rank, _N, _Cap, p_core) -> performance;
 classify_linux_role(_Rank, _N, _Cap, e_core) -> efficiency;
+classify_linux_role(_Rank, _N, _Cap, lp_e_core) -> efficiency;
 classify_linux_role(0, N, _Cap, _Hint) when N >= 3 -> super;
 classify_linux_role(0, 2, _Cap, _Hint) -> performance;
 classify_linux_role(Rank, N, _Cap, _Hint) when Rank =:= N - 1 -> efficiency;
@@ -1285,15 +1311,38 @@ build_linux_clusters(Cpus, Caches, ClockDomains, CpuToClockDom, CpuToRank) ->
     TopoGroups = group_by(
         fun(C) ->
             case maps:get(cluster_id, C, undefined) of
-                ClId when is_integer(ClId), ClId >= 0 -> {maps:get(package_id, C, 0), maps:get(die_id, C, 0), ClId};
-                _ -> undefined
+                ClId when is_integer(ClId), ClId >= 0, ClId =/= 16#ffff, ClId =/= 16#ffffffff ->
+                    {maps:get(package_id, C, 0), maps:get(die_id, C, 0), ClId};
+                _ ->
+                    undefined
             end
         end,
         Cpus
     ),
     ValidTopoGroups = [G || {K, _} = G <- TopoGroups, K =/= undefined],
     AllHaveTopoCluster = length(lists:flatmap(fun({_, Ms}) -> Ms end, ValidTopoGroups)) =:= NumCpus,
-    TopoSplitsHetero = length(ValidTopoGroups) >= length(lists:usort(maps:values(CpuToRank))),
+    NumTiers = length(lists:usort(maps:values(CpuToRank))),
+    TopoSplitsHetero = length(ValidTopoGroups) >= NumTiers,
+
+    %% Only treat cpufreq domains as hardware clusters when they represent shared multi-CPU
+    %% DVFS groups (not per-CPU amd-pstate / intel_pstate policies where every CPU is its own domain).
+    SharedDvfsDomains =
+        length(ClockDomains) > 1 andalso
+        length(ClockDomains) < NumCpus andalso
+        lists:any(fun(D) -> length(maps:get(cpu_ids, D, [])) > 1 end, ClockDomains) andalso
+        lists:all(fun(C) -> maps:is_key(maps:get(id, C), CpuToClockDom) end, Cpus),
+
+    %% Shared L3 cache groups (e.g. AMD multi-CCD when cluster_id is -1 and DVFS is per-CPU).
+    L3Caches = [Ca || Ca <- Caches, maps:get(level, Ca) =:= 3, length(maps:get(shared_cpu_ids, Ca, [])) > 1],
+    CpuToL3Id = lists:foldl(
+        fun(Ca, Acc) ->
+            CaId = maps:get(id, Ca),
+            lists:foldl(fun(Cid, A2) -> A2#{Cid => CaId} end, Acc, maps:get(shared_cpu_ids, Ca, []))
+        end,
+        #{},
+        L3Caches
+    ),
+    L3CoversAll = length(L3Caches) > 1 andalso lists:all(fun(C) -> maps:is_key(maps:get(id, C), CpuToL3Id) end, Cpus),
 
     {Source, RawGroups} =
         if
@@ -1302,11 +1351,27 @@ build_linux_clusters(Cpus, Caches, ClockDomains, CpuToClockDom, CpuToRank) ->
                     {maps:get(package_id, hd(Ms), 0), maps:get(die_id, hd(Ms), 0), ClId, Ms}
                     || {{_, _, ClId}, Ms} <- ValidTopoGroups
                 ]};
-            length(ClockDomains) > 1 ->
-                DomGroups = group_by(fun(C) -> maps:get(maps:get(id, C), CpuToClockDom, 0) end, Cpus),
+            SharedDvfsDomains ->
+                DomGroups = group_by(
+                    fun(C) ->
+                        {maps:get(package_id, C, 0), maps:get(die_id, C, 0), maps:get(maps:get(id, C), CpuToClockDom, undefined)}
+                    end,
+                    Cpus
+                ),
                 {sysfs_cpufreq, [
-                    {maps:get(package_id, hd(Ms), 0), maps:get(die_id, hd(Ms), 0), DomId, Ms}
-                    || {DomId, Ms} <- DomGroups
+                    {Pkg, Die, DomId, Ms}
+                    || {{Pkg, Die, DomId}, Ms} <- DomGroups
+                ]};
+            L3CoversAll ->
+                L3Groups = group_by(
+                    fun(C) ->
+                        {maps:get(package_id, C, 0), maps:get(die_id, C, 0), maps:get(maps:get(id, C), CpuToL3Id, undefined)}
+                    end,
+                    Cpus
+                ),
+                {sysfs_cache, [
+                    {Pkg, Die, CaId, Ms}
+                    || {{Pkg, Die, CaId}, Ms} <- L3Groups
                 ]};
             AllHaveTopoCluster andalso ValidTopoGroups =/= [] ->
                 {sysfs_topology, [
@@ -1336,7 +1401,12 @@ build_linux_clusters(Cpus, Caches, ClockDomains, CpuToClockDom, CpuToRank) ->
                    maps:get(level, Ca) >= 2,
                    is_subset(CpuIds, maps:get(shared_cpu_ids, Ca, []))
             ],
-            ClkId = maps:get(hd(CpuIds), CpuToClockDom, undefined),
+            ClkIds = lists:usort([maps:get(Cid, CpuToClockDom, undefined) || Cid <- CpuIds]),
+            ClkId =
+                case ClkIds of
+                    [Single] when Single =/= undefined -> Single;
+                    _ -> undefined
+                end,
             {MinRank, Pkg, Die, hd(CpuIds), #{
                 package_id => Pkg,
                 die_id => Die,
@@ -1459,6 +1529,29 @@ build_beam_or_flat_topology(Raw) ->
     ),
     CpuIds = [maps:get(id, C) || C <- Cpus],
     PhysCores = maps:get(physical_cores, Raw, max(1, length(Cpus))),
+    %% If flat synthesis came from macOS Intel HT without per-core IDs, pair HT siblings onto physical cores.
+    CpusWithCores =
+        case lists:all(fun(C) -> maps:get(core_id, C) =:= maps:get(id, C) end, Cpus) andalso
+             PhysCores > 0 andalso length(Cpus) > PhysCores andalso (length(Cpus) rem PhysCores) =:= 0 of
+            true ->
+                Tpc = length(Cpus) div PhysCores,
+                [C#{core_id => maps:get(id, C) div Tpc} || C <- Cpus];
+            false ->
+                Cpus
+        end,
+    NumaNodeIds = lists:usort([
+        N || C <- CpusWithCores,
+             N <- [maps:get(numa_node, C, undefined)],
+             is_integer(N), N >= 0
+    ]),
+    BeamNumaNodes = [
+        #{
+            id => NId,
+            cpu_ids => lists:sort([maps:get(id, C) || C <- CpusWithCores, maps:get(numa_node, C, undefined) =:= NId]),
+            distances => []
+        }
+        || NId <- NumaNodeIds
+    ],
     ClockDomains =
         case FlatDomId of
             0 -> [#{id => 0, cpu_ids => CpuIds, min_freq_khz => FlatMinK, max_freq_khz => FlatMaxK}];
@@ -1472,7 +1565,7 @@ build_beam_or_flat_topology(Raw) ->
         capacity => undefined,
         max_freq_khz => FlatMaxK,
         physical_cores => PhysCores,
-        logical_cpus => length(Cpus),
+        logical_cpus => length(CpusWithCores),
         cpu_ids => CpuIds,
         l1i_bytes => maps:get(l1i_bytes, Raw, undefined),
         l1d_bytes => maps:get(l1d_bytes, Raw, undefined),
@@ -1482,7 +1575,7 @@ build_beam_or_flat_topology(Raw) ->
     Clusters = lists:map(
         fun(PkgId) ->
             ClId = maps:get(PkgId, PkgToClusterId, 0),
-            PkgCpuIds = lists:sort([maps:get(id, C) || C <- Cpus, maps:get(package_id, C, 0) =:= PkgId]),
+            PkgCpuIds = lists:sort([maps:get(id, C) || C <- CpusWithCores, maps:get(package_id, C, 0) =:= PkgId]),
             #{
                 id => ClId,
                 package_id => PkgId,
@@ -1497,11 +1590,11 @@ build_beam_or_flat_topology(Raw) ->
         end,
         PkgIds
     ),
-    Caches = maybe_append_darwin_l3([], Raw, Cpus, maps:get(cache_line_size, Raw, undefined)),
+    Caches = maybe_append_darwin_l3([], Raw, CpusWithCores, maps:get(cache_line_size, Raw, undefined)),
     AffinityIds = maps:get(affinity_cpu_ids, Raw, CpuIds),
     Topo = #{
         is_hybrid => false,
-        logical_cpus => length(Cpus),
+        logical_cpus => length(CpusWithCores),
         physical_cores => PhysCores,
         packages => max(1, length(PkgIds)),
         dies => 1,
@@ -1509,8 +1602,8 @@ build_beam_or_flat_topology(Raw) ->
         clusters => Clusters,
         caches => Caches,
         clock_domains => ClockDomains,
-        numa_nodes => [],
-        cpus => Cpus
+        numa_nodes => BeamNumaNodes,
+        cpus => CpusWithCores
     },
     {Topo, AffinityIds}.
 

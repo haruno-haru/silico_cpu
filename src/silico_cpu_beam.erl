@@ -111,8 +111,8 @@ detect_endian() ->
 
 pick_logical_count(SchedOnline) ->
     Candidates = [
-        safe_sysinfo(logical_processors_online, unknown),
         safe_sysinfo(logical_processors_available, unknown),
+        safe_sysinfo(logical_processors_online, unknown),
         safe_sysinfo(logical_processors, unknown),
         SchedOnline
     ],

@@ -630,7 +630,135 @@ cross_socket_multi_numa_and_beam_sct_erts_test() ->
     BeamTopo = silico_cpu:normalize_raw(BeamRaw, beam),
     {ok, BeamSct} = silico_cpu:beam_sct(BeamTopo),
     ?assertEqual(<<"L0c0p0n0:L1c0p1n1">>, BeamSct),
-    assert_erts_accepts_sct(BeamSct).
+    assert_erts_accepts_sct(BeamSct),
+    %% Pure BEAM multi-NUMA topology populates topology.numa_nodes
+    BeamNuma = maps:get(numa_nodes, maps:get(topology, BeamTopo)),
+    ?assertEqual([0, 1], [maps:get(id, N) || N <- BeamNuma]),
+    ?assertEqual([[0], [1]], [maps:get(cpu_ids, N) || N <- BeamNuma]).
+
+linux_x86_capacity_per_cpu_dvfs_and_l3_ccd_test() ->
+    %% 1. Dual-CCD x86_64 with uniform cpu_capacity=1024 (Linux >= 6.13), invalid cluster_id=65535,
+    %%    per-CPU DVFS (amd-pstate), and asymmetric L3 caches (96 MiB vs 32 MiB).
+    MakeCcd = fun(Id, Die, Core, Sibs, L3SizeStr, L3Shared) ->
+        #{
+            id => Id, online => true, schedulable => true,
+            package_id => 0, die_id => Die, cluster_id => 65535, core_id => Core,
+            thread_siblings => Sibs, capacity => 1024,
+            min_freq_khz => 400000, max_freq_khz => 5400000,
+            related_cpus => [Id], cppc_highest_perf => 166,
+            caches => [
+                #{level => 2, type => <<"Unified">>, size_str => <<"1024K">>, line_size_bytes => 64, shared_cpu_ids => Sibs},
+                #{level => 3, type => <<"Unified">>, size_str => L3SizeStr, line_size_bytes => 64, shared_cpu_ids => L3Shared}
+            ]
+        }
+    end,
+    Cpus = [
+        MakeCcd(0, 0, 0, [0, 2], <<"98304K">>, [0, 1, 2, 3]),
+        MakeCcd(1, 0, 1, [1, 3], <<"98304K">>, [0, 1, 2, 3]),
+        MakeCcd(2, 0, 0, [0, 2], <<"98304K">>, [0, 1, 2, 3]),
+        MakeCcd(3, 0, 1, [1, 3], <<"98304K">>, [0, 1, 2, 3]),
+        MakeCcd(4, 1, 2, [4, 6], <<"32768K">>, [4, 5, 6, 7]),
+        MakeCcd(5, 1, 3, [5, 7], <<"32768K">>, [4, 5, 6, 7]),
+        MakeCcd(6, 1, 2, [4, 6], <<"32768K">>, [4, 5, 6, 7]),
+        MakeCcd(7, 1, 3, [5, 7], <<"32768K">>, [4, 5, 6, 7])
+    ],
+    Topo = silico_cpu:normalize_raw(#{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        page_size => 4096, linux_cpus => Cpus, affinity_cpu_ids => lists:seq(0, 7)
+    }, nif),
+    T = maps:get(topology, Topo),
+    ?assertEqual(true, maps:get(is_hybrid, T)),
+    [Pl0, Pl1] = maps:get(perf_levels, T),
+    ?assertEqual([0, 1, 2, 3], maps:get(cpu_ids, Pl0)),
+    ?assertEqual([4, 5, 6, 7], maps:get(cpu_ids, Pl1)),
+    %% Per-CPU DVFS must NOT produce 8 fake clusters; L3 CCD clustering produces 2 clusters.
+    [Cl0, Cl1] = maps:get(clusters, T),
+    ?assertEqual(sysfs_cache, maps:get(source, Cl0)),
+    ?assertEqual([0, 1, 2, 3], maps:get(cpu_ids, Cl0)),
+    ?assertEqual([4, 5, 6, 7], maps:get(cpu_ids, Cl1)),
+    ?assertNot(maps:is_key(clock_domain_id, Cl0)),
+    ?assertEqual(8, length(maps:get(clock_domains, T))),
+
+    %% 2. Homogeneous x86_64 with ITMT favored-core cpu_capacity jitter and per-CPU DVFS must NOT split.
+    MakeItmt = fun(Id, Cap) ->
+        #{
+            id => Id, online => true, schedulable => true,
+            package_id => 0, die_id => 0, cluster_id => 65535, core_id => Id,
+            thread_siblings => [Id], capacity => Cap,
+            min_freq_khz => 800000, max_freq_khz => 5000000,
+            related_cpus => [Id],
+            caches => [
+                #{level => 2, type => <<"Unified">>, size_str => <<"1024K">>, line_size_bytes => 64, shared_cpu_ids => [Id]},
+                #{level => 3, type => <<"Unified">>, size_str => <<"16384K">>, line_size_bytes => 64, shared_cpu_ids => [0, 1, 2, 3]}
+            ]
+        }
+    end,
+    TopoItmt = silico_cpu:normalize_raw(#{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        page_size => 4096,
+        linux_cpus => [MakeItmt(0, 1024), MakeItmt(1, 1024), MakeItmt(2, 980), MakeItmt(3, 980)],
+        affinity_cpu_ids => [0, 1, 2, 3]
+    }, nif),
+    TItmt = maps:get(topology, TopoItmt),
+    ?assertEqual(false, maps:get(is_hybrid, TItmt)),
+    ?assertEqual(1, length(maps:get(perf_levels, TItmt))),
+    ?assertEqual(1, length(maps:get(clusters, TItmt))).
+
+linux_intel_three_tier_lowpower_and_darwin_edge_cases_test() ->
+    %% 1. Intel 3-tier hybrid (cpu_core, cpu_atom, cpu_lowpower) with equal max_freq_khz
+    %%    verifies hint_priority ordering: p_core > e_core > lp_e_core.
+    MakeHybrid = fun(Id, L2Str, L2Shared) ->
+        #{
+            id => Id, online => true, schedulable => true,
+            package_id => 0, die_id => 0, core_id => Id,
+            thread_siblings => [Id], max_freq_khz => 4000000,
+            caches => [#{level => 2, type => <<"Unified">>, size_str => L2Str, line_size_bytes => 64, shared_cpu_ids => L2Shared}]
+        }
+    end,
+    Topo3 = silico_cpu:normalize_raw(#{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        page_size => 4096,
+        intel_core_cpu_ids => [0, 1],
+        intel_atom_cpu_ids => [2, 3],
+        intel_lowpower_cpu_ids => [4, 5],
+        linux_cpus => [
+            MakeHybrid(0, <<"2048K">>, [0]),
+            MakeHybrid(1, <<"2048K">>, [1]),
+            MakeHybrid(2, <<"4096K">>, [2, 3]),
+            MakeHybrid(3, <<"4096K">>, [2, 3]),
+            MakeHybrid(4, <<"2048K">>, [4, 5]),
+            MakeHybrid(5, <<"2048K">>, [4, 5])
+        ],
+        affinity_cpu_ids => [0, 1, 2, 3, 4, 5]
+    }, nif),
+    [TierP, TierE, TierLP] = maps:get(perf_levels, maps:get(topology, Topo3)),
+    ?assertEqual([0, 1], maps:get(cpu_ids, TierP)),
+    ?assertEqual(performance, maps:get(role, TierP)),
+    ?assertEqual([2, 3], maps:get(cpu_ids, TierE)),
+    ?assertEqual(efficiency, maps:get(role, TierE)),
+    ?assertEqual([4, 5], maps:get(cpu_ids, TierLP)),
+    ?assertEqual(efficiency, maps:get(role, TierLP)),
+
+    %% 2. Darwin x86_64: missing machdep.cpu.*features (e.g. Rosetta) must omit vlen_bits,
+    %%    and avx512 sub-features must be gated on hw.optional.avx512f.
+    SampleRosetta = <<
+        "hw.pagesize: 4096\n"
+        "hw.logicalcpu: 8\n"
+        "hw.physicalcpu: 4\n"
+        "hw.packages: 1\n"
+        "hw.optional.avx512dq: 1\n"
+        "hw.optional.avx512vl: 1\n"
+    >>,
+    {ok, RawRos} = silico_cpu_darwin_pure:parse_sysctl_output(
+        SampleRosetta, #{os => macos, arch => x86_64, endian => little, ptr_bits => 64}
+    ),
+    TopoRos = silico_cpu:normalize_raw(RawRos, pure_erlang),
+    IsaRos = maps:get(isa, TopoRos),
+    ?assertEqual([], maps:get(features, IsaRos)),
+    ?assertNot(maps:is_key(vlen_bits, IsaRos)),
+    %% Intel Mac HT pairing in flat synthesis: 8 logical CPUs over 4 physical cores -> core_id 0,0,1,1,2,2,3,3
+    CoreIds = [maps:get(core_id, C) || C <- maps:get(cpus, maps:get(topology, TopoRos))],
+    ?assertEqual([0, 0, 1, 1, 2, 2, 3, 3], CoreIds).
 
 flat_fallback_multi_socket_cluster_integrity_test() ->
     Raw = #{

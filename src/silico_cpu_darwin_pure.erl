@@ -294,18 +294,27 @@ extract_darwin_isa(x86_64, KV) ->
         {<<"hw.optional.avx512vl">>, <<"avx512vl">>},
         {<<"hw.optional.avx512vnni">>, <<"avx512_vnni">>}
     ],
-    F4 = [Name || {Key, Name} <- Avx512Map, kv_flag(KV, Key)],
+    F4 =
+        case kv_flag(KV, <<"hw.optional.avx512f">>) of
+            true -> [Name || {Key, Name} <- Avx512Map, kv_flag(KV, Key)];
+            false -> []
+        end,
     Feats = lists:usort([
         list_to_binary(string:lowercase(binary_to_list(T)))
         || T <- F1 ++ F2 ++ F3 ++ F4
     ]),
     Vlen =
-        case lists:member(<<"avx512f">>, Feats) of
-            true -> 512;
-            false ->
-                case lists:member(<<"avx2">>, Feats) orelse lists:member(<<"avx1.0">>, Feats) of
-                    true -> 256;
-                    false -> 128
+        case Feats of
+            [] ->
+                undefined;
+            _ ->
+                case lists:member(<<"avx512f">>, Feats) of
+                    true -> 512;
+                    false ->
+                        case lists:member(<<"avx2">>, Feats) orelse lists:member(<<"avx1.0">>, Feats) of
+                            true -> 256;
+                            false -> 128
+                        end
                 end
         end,
     {Feats, [], Vlen, undefined};

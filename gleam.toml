@@ -1,5 +1,5 @@
 name = "silico_cpu"
-version = "0.1.1"
+version = "0.1.2"
 target = "erlang"
 description = "Read-only CPU topology, heterogeneous core and cluster detection, ISA features, and affinity introspection for Erlang, Elixir, and Gleam."
 licences = ["Apache-2.0"]

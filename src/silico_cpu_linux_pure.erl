@@ -46,7 +46,8 @@ do_probe(CpuIds) ->
     Base0b = probe_arm64_vector_lengths(Base0a, Arch),
     Base1 = maybe_put_cpulist(Base0b, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
     Base2 = maybe_put_cpulist(Base1, intel_atom_cpu_ids, "/sys/devices/cpu_atom/cpus"),
-    probe_cgroup(Base2).
+    Base3 = maybe_put_cpulist(Base2, intel_lowpower_cpu_ids, "/sys/devices/cpu_lowpower/cpus"),
+    probe_cgroup(Base3).
 
 scan_cpu_ids() ->
     case prim_file:list_dir("/sys/devices/system/cpu") of
@@ -86,10 +87,10 @@ read_cpu_entry(Id, OnlineSet, AffinitySet) ->
         schedulable => Online andalso sets:is_element(Id, AffinitySet),
         caches => read_cpu_caches(Prefix)
     },
-    M1 = maybe_put_nonneg_int(Base, package_id, Prefix ++ "/topology/physical_package_id"),
-    M2 = maybe_put_nonneg_int(M1, die_id, Prefix ++ "/topology/die_id"),
-    M3 = maybe_put_nonneg_int(M2, cluster_id, Prefix ++ "/topology/cluster_id"),
-    M4 = maybe_put_nonneg_int(M3, core_id, Prefix ++ "/topology/core_id"),
+    M1 = maybe_put_topo_id(Base, package_id, Prefix ++ "/topology/physical_package_id"),
+    M2 = maybe_put_topo_id(M1, die_id, Prefix ++ "/topology/die_id"),
+    M3 = maybe_put_topo_id(M2, cluster_id, Prefix ++ "/topology/cluster_id"),
+    M4 = maybe_put_topo_id(M3, core_id, Prefix ++ "/topology/core_id"),
     M5 =
         case read_cpulist_file(Prefix ++ "/topology/core_cpus_list") of
             [] -> maybe_put_cpulist(M4, thread_siblings, Prefix ++ "/topology/thread_siblings_list");
@@ -389,9 +390,9 @@ maybe_put_space_cpulist(Map, Key, Path) ->
             Map
     end.
 
-maybe_put_nonneg_int(Map, Key, Path) ->
+maybe_put_topo_id(Map, Key, Path) ->
     case read_int_file(Path) of
-        {ok, V} when V >= 0 -> Map#{Key => V};
+        {ok, V} when V >= 0, V =/= 16#ffff, V =/= 16#ffffffff -> Map#{Key => V};
         _ -> Map
     end.
 

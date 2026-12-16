@@ -218,7 +218,13 @@ static void probe_x86_cpuid(
             __cpuid_count(7, 1, eax, ebx, ecx, edx);
             if (os_avx && (eax & (1u << 4)))     feats = enif_make_list_cell(env, make_bin(env, "avx_vnni"), feats);
             if (os_avx512 && (eax & (1u << 5)))  feats = enif_make_list_cell(env, make_bin(env, "avx512_bf16"), feats);
-            if (os_avx && (edx & (1u << 19)))    feats = enif_make_list_cell(env, make_bin(env, "avx10"), feats);
+            if (os_avx512 && (edx & (1u << 19)) && max_leaf >= 0x24u) {
+                unsigned int a24 = 0, b24 = 0, c24 = 0, d24 = 0;
+                __cpuid_count(0x24u, 0, a24, b24, c24, d24);
+                if ((b24 & 0xffu) > 0u) {
+                    feats = enif_make_list_cell(env, make_bin(env, "avx10"), feats);
+                }
+            }
         }
     }
 
@@ -407,7 +413,7 @@ static int parse_pmgr_voltage_table_data(CFTypeRef ref, uint64_t *out_min_khz, u
     if (!p) return 0;
 
     size_t entries = (size_t)len / 8;
-    int seen_any = 0;
+    size_t valid_count = 0;
     int unit_hz = -1; /* 1 = Hz, 0 = kHz */
     uint32_t prev_raw = 0;
     uint64_t min_khz = 0;
@@ -437,20 +443,20 @@ static int parse_pmgr_voltage_table_data(CFTypeRef ref, uint64_t *out_min_khz, u
         } else if (unit_hz != entry_unit) {
             return 0;
         }
-        if (seen_any && raw_val < prev_raw) {
+        if (valid_count > 0 && raw_val < prev_raw) {
             /* Reject non-monotonic (e.g. descending period) tables. */
             return 0;
         }
         prev_raw = raw_val;
         uint64_t khz = unit_hz ? ((uint64_t)raw_val / 1000ULL) : (uint64_t)raw_val;
-        if (!seen_any) {
+        if (valid_count == 0) {
             min_khz = khz;
-            seen_any = 1;
         }
         max_khz = khz;
+        valid_count++;
     }
 
-    if (!seen_any || min_khz == 0 || max_khz < min_khz) return 0;
+    if (valid_count < 2 || min_khz == 0 || max_khz < min_khz) return 0;
     *out_min_khz = min_khz;
     *out_max_khz = max_khz;
     return 1;
@@ -1336,7 +1342,7 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         num_bits *= 2u;
     }
 
-    /* Intel hybrid PMU lists if exposed */
+    /* Intel hybrid PMU lists if exposed (core / atom / lowpower) */
     char *core_str = read_file_alloc("/sys/devices/cpu_core/cpus", 262144);
     if (core_str) {
         map_put(env, &root, "intel_core_cpu_ids", parse_cpulist_to_erl(env, core_str));
@@ -1347,6 +1353,13 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         map_put(env, &root, "intel_atom_cpu_ids", parse_cpulist_to_erl(env, atom_str));
         free(atom_str);
     }
+    char *lp_str = read_file_alloc("/sys/devices/cpu_lowpower/cpus", 262144);
+    if (lp_str) {
+        map_put(env, &root, "intel_lowpower_cpu_ids", parse_cpulist_to_erl(env, lp_str));
+        free(lp_str);
+    }
+
+    char *online_list_str = read_file_alloc("/sys/devices/system/cpu/online", 262144);
 
     ERL_NIF_TERM affinity_list = enif_make_list(env, 0);
     ERL_NIF_TERM cpu_entries = enif_make_list(env, 0);
@@ -1365,6 +1378,29 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/online", cid);
         if (read_file_i64(path, &iv)) {
             is_online = (iv != 0);
+        } else if (online_list_str && online_list_str[0] != '\0') {
+            int found_online = 0;
+            const char *op = online_list_str;
+            while (*op) {
+                while (*op == ' ' || *op == ',' || *op == '\n' || *op == '\r' || *op == '\t') op++;
+                if (!isdigit((unsigned char)*op)) break;
+                char *end1 = NULL;
+                unsigned long a = strtoul(op, &end1, 10);
+                unsigned long b = a;
+                op = end1;
+                if (*op == '-') {
+                    op++;
+                    char *end2 = NULL;
+                    b = strtoul(op, &end2, 10);
+                    op = end2;
+                }
+                if ((unsigned long)cid >= a && (unsigned long)cid <= b) {
+                    found_online = 1;
+                    break;
+                }
+                while (*op && *op != ',') op++;
+            }
+            is_online = found_online;
         }
         map_put(env, &cm, "online", enif_make_atom(env, is_online ? "true" : "false"));
 
@@ -1375,16 +1411,20 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         }
 
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", cid);
-        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "package_id", enif_make_int64(env, iv));
+        if (read_file_i64(path, &iv) && iv >= 0 && iv != 0xffff && iv != 0xffffffffLL)
+            map_put(env, &cm, "package_id", enif_make_int64(env, iv));
 
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/die_id", cid);
-        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "die_id", enif_make_int64(env, iv));
+        if (read_file_i64(path, &iv) && iv >= 0 && iv != 0xffff && iv != 0xffffffffLL)
+            map_put(env, &cm, "die_id", enif_make_int64(env, iv));
 
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/cluster_id", cid);
-        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "cluster_id", enif_make_int64(env, iv));
+        if (read_file_i64(path, &iv) && iv >= 0 && iv != 0xffff && iv != 0xffffffffLL)
+            map_put(env, &cm, "cluster_id", enif_make_int64(env, iv));
 
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/core_id", cid);
-        if (read_file_i64(path, &iv) && iv >= 0) map_put(env, &cm, "core_id", enif_make_int64(env, iv));
+        if (read_file_i64(path, &iv) && iv >= 0 && iv != 0xffff && iv != 0xffffffffLL)
+            map_put(env, &cm, "core_id", enif_make_int64(env, iv));
 
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/core_cpus_list", cid);
         char *sib_str = read_file_alloc(path, 262144);
@@ -1459,6 +1499,7 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         cpu_entries = enif_make_list_cell(env, cm, cpu_entries);
     }
 
+    if (online_list_str) free(online_list_str);
     if (aff_set) CPU_FREE(aff_set);
     free(cpu_ids);
 
@@ -1475,8 +1516,8 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     map_put(env, &root, "linux_hwcap", enif_make_uint64(env, (uint64_t)hwcap));
     map_put(env, &root, "linux_hwcap2", enif_make_uint64(env, (uint64_t)hwcap2));
 
-    /* SVE vector width (prctl PR_SVE_GET_VL = 51) vs SME streaming width (PR_SME_GET_VL = 64) */
-    uint64_t vlen = 128;
+    /* SVE vector width (prctl PR_SVE_GET_VL = 51) vs SME streaming width (PR_SME_GET_VL = 64).
+       Do not fabricate vlen_bits = 128 when HWCAP_SVE is set and prctl fails (matches pure_erlang). */
 #ifndef PR_SVE_GET_VL
 #define PR_SVE_GET_VL 51
 #endif
@@ -1487,10 +1528,13 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         int vl = prctl(PR_SVE_GET_VL, 0, 0, 0, 0);
         if (vl > 0) {
             uint64_t bytes = (uint64_t)(vl & 0xffff);
-            if (bytes >= 16) vlen = bytes * 8;
+            if (bytes >= 16) {
+                map_put(env, &root, "vlen_bits", enif_make_uint64(env, bytes * 8));
+            }
         }
+    } else {
+        map_put(env, &root, "vlen_bits", enif_make_uint64(env, 128));
     }
-    map_put(env, &root, "vlen_bits", enif_make_uint64(env, vlen));
 
     if (hwcap2 & (1UL << 23)) { /* HWCAP2_SME */
         int svl = prctl(PR_SME_GET_VL, 0, 0, 0, 0);
