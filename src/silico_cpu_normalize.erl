@@ -156,7 +156,7 @@ extract_isa_features(Raw, ProcInfo, x86_64) ->
         end,
     VExt = lists:usort(maps:get(vendor_extensions, Raw, [])),
     {All, VExt};
-extract_isa_features(Raw, ProcInfo, riscv64) ->
+extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv32 ->
     IsaStrs = maps:get(riscv_isas, ProcInfo, []),
     {Std, Vend} =
         case IsaStrs of
@@ -210,8 +210,28 @@ normalize_arm_feat(Bin) when is_binary(Bin) ->
         "sm4" -> sm4;
         "sve" -> sve;
         "sve2" -> sve2;
+        "sve2p1" -> sve2p1;
+        "sve2p2" -> sve2p2;
+        "sveaes" -> sve_aes;
+        "sve_aes" -> sve_aes;
+        "svepmull" -> sve_pmull;
+        "sve_pmull" -> sve_pmull;
+        "svebitperm" -> sve_bitperm;
+        "sve_bitperm" -> sve_bitperm;
+        "svesha3" -> sve_sha3;
+        "sve_sha3" -> sve_sha3;
+        "svesm4" -> sve_sm4;
+        "sve_sm4" -> sve_sm4;
         "svebf16" -> sve_bf16;
+        "sve_bf16" -> sve_bf16;
+        "sveebf16" -> sve_ebf16;
+        "sve_ebf16" -> sve_ebf16;
+        "sveb16b16" -> sve_b16b16;
+        "sve_b16b16" -> sve_b16b16;
         "svei8mm" -> sve_i8mm;
+        "sve_i8mm" -> sve_i8mm;
+        "svef16mm" -> sve_f16mm;
+        "sve_f16mm" -> sve_f16mm;
         "svef32mm" -> f32mm;
         "svef64mm" -> f64mm;
         "f32mm" -> f32mm;
@@ -219,19 +239,78 @@ normalize_arm_feat(Bin) when is_binary(Bin) ->
         "sme" -> sme;
         "sme2" -> sme2;
         "sme2p1" -> sme2p1;
+        "sme2p2" -> sme2p2;
+        "smefa64" -> sme_fa64;
+        "sme_fa64" -> sme_fa64;
         "smef64f64" -> sme_f64f64;
         "sme_f64f64" -> sme_f64f64;
         "smei16i64" -> sme_i16i64;
         "sme_i16i64" -> sme_i16i64;
+        "smei8i32" -> sme_i8i32;
+        "sme_i8i32" -> sme_i8i32;
+        "smei16i32" -> sme_i16i32;
+        "sme_i16i32" -> sme_i16i32;
+        "smebi32i32" -> sme_bi32i32;
+        "sme_bi32i32" -> sme_bi32i32;
+        "smef16f32" -> sme_f16f32;
+        "sme_f16f32" -> sme_f16f32;
+        "smeb16f32" -> sme_b16f32;
+        "sme_b16f32" -> sme_b16f32;
+        "smef32f32" -> sme_f32f32;
+        "sme_f32f32" -> sme_f32f32;
         "smef16f16" -> sme_f16f16;
         "sme_f16f16" -> sme_f16f16;
         "smeb16b16" -> sme_b16b16;
         "sme_b16b16" -> sme_b16b16;
+        "smef8f16" -> sme_f8f16;
+        "sme_f8f16" -> sme_f8f16;
+        "smef8f32" -> sme_f8f32;
+        "sme_f8f32" -> sme_f8f32;
+        "smelutv2" -> sme_lutv2;
+        "sme_lutv2" -> sme_lutv2;
+        "smesf8fma" -> sme_sf8fma;
+        "sme_sf8fma" -> sme_sf8fma;
+        "smesf8dp4" -> sme_sf8dp4;
+        "sme_sf8dp4" -> sme_sf8dp4;
+        "smesf8dp2" -> sme_sf8dp2;
+        "sme_sf8dp2" -> sme_sf8dp2;
+        "fp8" -> fp8;
+        "fpmr" -> fpmr;
+        "lut" -> lut;
+        "faminmax" -> faminmax;
+        "f8cvt" -> f8cvt;
+        "f8fma" -> f8fma;
+        "f8dp4" -> f8dp4;
+        "f8dp2" -> f8dp2;
+        "f8e4m3" -> f8e4m3;
+        "f8e5m2" -> f8e5m2;
+        "f8mm8" -> f8mm8;
+        "f8mm4" -> f8mm4;
+        "asimdrdm" -> rdm;
+        "rdm" -> rdm;
+        "dcpop" -> dpb;
+        "dpb" -> dpb;
+        "dcpodp" -> dpb2;
+        "dpb2" -> dpb2;
+        "afp" -> afp;
+        "rpres" -> rpres;
+        "cssc" -> cssc;
+        "hbc" -> hbc;
+        "mops" -> mops;
+        "wfxt" -> wfxt;
+        "lrcpc3" -> rcpc3;
+        "rcpc3" -> rcpc3;
+        "lse128" -> lse128;
+        "rng" -> rng;
         "bti" -> bti;
         "paca" -> paca;
         "pacg" -> pacg;
+        "pauth2" -> pauth2;
+        "fpac" -> fpac;
         "mte" -> mte;
         "mte2" -> mte2;
+        "mte3" -> mte3;
+        "mte4" -> mte4;
         "dit" -> dit;
         "sb" -> sb;
         "ssbs" -> ssbs;
@@ -255,9 +334,11 @@ decode_linux_arm64_hwcap(Hw1, Hw2) ->
         {8, lse},
         {9, fp16},
         {10, fp16},
+        {12, rdm},
         {13, jscvt},
         {14, fcma},
         {15, rcpc},
+        {16, dpb},
         {17, sha3},
         {18, sm3},
         {19, sm4},
@@ -272,10 +353,21 @@ decode_linux_arm64_hwcap(Hw1, Hw2) ->
         {28, ssbs},
         {29, sb},
         {30, paca},
-        {31, pacg}
+        {31, pacg},
+        {35, f8mm8},
+        {36, f8mm4},
+        {37, sve_f16mm},
+        {41, sve2p2},
+        {42, sme2p2}
     ],
     Bits2 = [
+        {0, dpb2},
         {1, sve2},
+        {2, sve_aes},
+        {3, sve_pmull},
+        {4, sve_bitperm},
+        {5, sve_sha3},
+        {6, sve_sm4},
         {7, flagm2},
         {8, frintts},
         {9, sve_i8mm},
@@ -284,16 +376,51 @@ decode_linux_arm64_hwcap(Hw1, Hw2) ->
         {12, sve_bf16},
         {13, i8mm},
         {14, bf16},
+        {16, rng},
         {17, bti},
         {18, mte},
+        {20, afp},
+        {21, rpres},
+        {22, mte3},
         {23, sme},
         {24, sme_i16i64},
         {25, sme_f64f64},
+        {26, sme_i8i32},
+        {27, sme_f16f32},
+        {28, sme_b16f32},
+        {29, sme_f32f32},
+        {30, sme_fa64},
+        {31, wfxt},
         {32, ebf16},
+        {33, sve_ebf16},
+        {34, cssc},
+        {36, sve2p1},
         {37, sme2},
         {38, sme2p1},
+        {39, sme_i16i32},
+        {40, sme_bi32i32},
         {41, sme_b16b16},
-        {42, sme_f16f16}
+        {42, sme_f16f16},
+        {43, mops},
+        {44, hbc},
+        {45, sve_b16b16},
+        {46, rcpc3},
+        {47, lse128},
+        {48, fpmr},
+        {49, lut},
+        {50, faminmax},
+        {51, f8cvt},
+        {52, f8fma},
+        {53, f8dp4},
+        {54, f8dp2},
+        {55, f8e4m3},
+        {56, f8e5m2},
+        {57, sme_lutv2},
+        {58, sme_f8f16},
+        {59, sme_f8f32},
+        {60, sme_sf8fma},
+        {61, sme_sf8dp4},
+        {62, sme_sf8dp2}
     ],
     F1 = [Name || {Bit, Name} <- Bits1, (Hw1 band (1 bsl Bit)) =/= 0],
     F2 = [Name || {Bit, Name} <- Bits2, (Hw2 band (1 bsl Bit)) =/= 0],
@@ -337,21 +464,40 @@ normalize_x86_feat(Bin) when is_binary(Bin) ->
         "rdseed" -> rdseed;
         "avx512f" -> avx512f;
         "avx512dq" -> avx512dq;
+        "avx512_ifma" -> avx512_ifma;
+        "avx512ifma" -> avx512_ifma;
         "avx512cd" -> avx512cd;
         "avx512bw" -> avx512bw;
         "avx512vl" -> avx512vl;
+        "avx512_vbmi" -> avx512_vbmi;
+        "avx512vbmi" -> avx512_vbmi;
+        "avx512_vbmi2" -> avx512_vbmi2;
+        "avx512vbmi2" -> avx512_vbmi2;
+        "gfni" -> gfni;
+        "vaes" -> vaes;
+        "vpclmulqdq" -> vpclmulqdq;
         "avx512_vnni" -> avx512_vnni;
         "avx512vnni" -> avx512_vnni;
+        "avx512_bitalg" -> avx512_bitalg;
+        "avx512bitalg" -> avx512_bitalg;
+        "avx512_vpopcntdq" -> avx512_vpopcntdq;
+        "avx512vpopcntdq" -> avx512_vpopcntdq;
         "avx512_bf16" -> avx512_bf16;
         "avx512bf16" -> avx512_bf16;
         "avx512_fp16" -> avx512_fp16;
         "avx512fp16" -> avx512_fp16;
         "avx_vnni" -> avx_vnni;
         "avxvnni" -> avx_vnni;
+        "avx_ifma" -> avx_ifma;
+        "avxifma" -> avx_ifma;
+        "sha512" -> sha512;
+        "sm3" -> sm3;
+        "sm4" -> sm4;
         "avx10" -> avx10;
         "amx_tile" -> amx_tile;
         "amx_bf16" -> amx_bf16;
         "amx_int8" -> amx_int8;
+        "amx_fp16" -> amx_fp16;
         _ -> undefined
     end;
 normalize_x86_feat(_) -> undefined.
@@ -397,18 +543,77 @@ parse_riscv_isa(Bin) ->
                 "xsmt" ++ _ -> {SAcc, [list_to_binary("spacemit." ++ Tok) | VAcc]};
                 "xsfv" ++ _ -> {SAcc, [list_to_binary("sifive." ++ Tok) | VAcc]};
                 "x" ++ _ -> {SAcc, [list_to_binary(Tok) | VAcc]};
+                "za64rs" -> {[za64rs | SAcc], VAcc};
+                "zaamo" -> {[zaamo | SAcc], VAcc};
+                "zabha" -> {[zabha | SAcc], VAcc};
+                "zacas" -> {[zacas | SAcc], VAcc};
+                "zalasr" -> {[zalasr | SAcc], VAcc};
+                "zalrsc" -> {[zalrsc | SAcc], VAcc};
+                "zawrs" -> {[zawrs | SAcc], VAcc};
                 "zba" -> {[zba | SAcc], VAcc};
                 "zbb" -> {[zbb | SAcc], VAcc};
+                "zbc" -> {[zbc | SAcc], VAcc};
+                "zbkb" -> {[zbkb | SAcc], VAcc};
+                "zbkc" -> {[zbkc | SAcc], VAcc};
+                "zbkx" -> {[zbkx | SAcc], VAcc};
                 "zbs" -> {[zbs | SAcc], VAcc};
+                "zca" -> {[zca | SAcc], VAcc};
+                "zcb" -> {[zcb | SAcc], VAcc};
+                "zcd" -> {[zcd | SAcc], VAcc};
+                "zcf" -> {[zcf | SAcc], VAcc};
+                "zcmop" -> {[zcmop | SAcc], VAcc};
+                "zfa" -> {[zfa | SAcc], VAcc};
+                "zfbfmin" -> {[zfbfmin | SAcc], VAcc};
                 "zfh" -> {[zfh | SAcc], VAcc};
                 "zfhmin" -> {[zfhmin | SAcc], VAcc};
+                "zic64b" -> {[zic64b | SAcc], VAcc};
+                "zicbom" -> {[zicbom | SAcc], VAcc};
+                "zicbop" -> {[zicbop | SAcc], VAcc};
+                "zicboz" -> {[zicboz | SAcc], VAcc};
+                "zicntr" -> {[zicntr | SAcc], VAcc};
+                "zicond" -> {[zicond | SAcc], VAcc};
+                "zicsr" -> {[zicsr | SAcc], VAcc};
+                "zifencei" -> {[zifencei | SAcc], VAcc};
+                "zihintntl" -> {[zihintntl | SAcc], VAcc};
+                "zihintpause" -> {[zihintpause | SAcc], VAcc};
+                "zihpm" -> {[zihpm | SAcc], VAcc};
+                "zimop" -> {[zimop | SAcc], VAcc};
+                "zk" -> {[zk | SAcc], VAcc};
+                "zkn" -> {[zkn | SAcc], VAcc};
+                "zknd" -> {[zknd | SAcc], VAcc};
+                "zkne" -> {[zkne | SAcc], VAcc};
+                "zknh" -> {[zknh | SAcc], VAcc};
+                "zkr" -> {[zkr | SAcc], VAcc};
+                "zks" -> {[zks | SAcc], VAcc};
+                "zksed" -> {[zksed | SAcc], VAcc};
+                "zksh" -> {[zksh | SAcc], VAcc};
+                "zkt" -> {[zkt | SAcc], VAcc};
+                "ztso" -> {[ztso | SAcc], VAcc};
                 "zvbb" -> {[zvbb | SAcc], VAcc};
                 "zvbc" -> {[zvbc | SAcc], VAcc};
+                "zve32f" -> {[zve32f | SAcc], VAcc};
+                "zve32x" -> {[zve32x | SAcc], VAcc};
+                "zve64d" -> {[zve64d | SAcc], VAcc};
+                "zve64f" -> {[zve64f | SAcc], VAcc};
+                "zve64x" -> {[zve64x | SAcc], VAcc};
+                "zvfbfmin" -> {[zvfbfmin | SAcc], VAcc};
+                "zvfbfwma" -> {[zvfbfwma | SAcc], VAcc};
+                "zvfh" -> {[zvfh | SAcc], VAcc};
+                "zvfhmin" -> {[zvfhmin | SAcc], VAcc};
+                "zvkb" -> {[zvkb | SAcc], VAcc};
+                "zvkg" -> {[zvkg | SAcc], VAcc};
                 "zvkn" -> {[zvkn | SAcc], VAcc};
+                "zvknc" -> {[zvknc | SAcc], VAcc};
+                "zvkned" -> {[zvkned | SAcc], VAcc};
+                "zvkng" -> {[zvkng | SAcc], VAcc};
                 "zvknha" -> {[zvknha | SAcc], VAcc};
-                "zicbom" -> {[zicbom | SAcc], VAcc};
-                "zicboz" -> {[zicboz | SAcc], VAcc};
-                "zicond" -> {[zicond | SAcc], VAcc};
+                "zvknhb" -> {[zvknhb | SAcc], VAcc};
+                "zvks" -> {[zvks | SAcc], VAcc};
+                "zvksc" -> {[zvksc | SAcc], VAcc};
+                "zvksed" -> {[zvksed | SAcc], VAcc};
+                "zvksg" -> {[zvksg | SAcc], VAcc};
+                "zvksh" -> {[zvksh | SAcc], VAcc};
+                "zvkt" -> {[zvkt | SAcc], VAcc};
                 _ -> {SAcc, VAcc}
             end
         end,

@@ -133,4 +133,52 @@ defmodule Silico.CPUTest do
     assert topo.isa.sme_svl_bits == nil
     assert topo.affinity.cgroup_cpu_quota == nil
   end
+
+  test "exposes extended x86_64, ARM64, and RISC-V ISA features through has_feature?/2" do
+    base_cpu = [%{id: 0, online: true, schedulable: true, package_id: 0, core_id: 0}]
+
+    x86_topo =
+      :silico_cpu.normalize_raw(
+        %{
+          os: :linux,
+          arch: :x86_64,
+          endian: :little,
+          ptr_bits: 64,
+          proc_cpuinfo:
+            "processor\t: 0\nflags\t\t: sse sse2 avx avx2 avx512f avx512_vbmi2 gfni vaes vpclmulqdq sha512 amx_fp16\n",
+          beam_cpus: base_cpu
+        },
+        :pure_erlang
+      )
+      |> CPU.from_erlang()
+
+    for feat <- [:avx512_vbmi2, :gfni, :vaes, :vpclmulqdq, :sha512, :amx_fp16] do
+      assert CPU.has_feature?(x86_topo, feat)
+    end
+
+    rv_topo =
+      :silico_cpu.normalize_raw(
+        %{
+          os: :linux,
+          arch: :riscv64,
+          endian: :little,
+          ptr_bits: 64,
+          proc_cpuinfo:
+            "processor\t: 0\nisa\t\t: rv64imafdcv_zba_zbb_zbs_zacas_zvfbfwma_zvkn_zicond\n",
+          beam_cpus: base_cpu
+        },
+        :pure_erlang
+      )
+      |> CPU.from_erlang()
+
+    for feat <- [:v1_0, :zacas, :zvfbfwma, :zvkn, :zicond] do
+      assert CPU.has_feature?(rv_topo, feat)
+    end
+
+    if CPU.nif_loaded?() do
+      assert {:ok, nif_topo} = CPU.topology(method: :nif)
+      assert {:ok, pure_topo} = CPU.topology(method: :pure_erlang)
+      assert nif_topo.isa.features == pure_topo.isa.features
+    end
+  end
 end

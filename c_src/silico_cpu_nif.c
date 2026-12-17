@@ -205,10 +205,18 @@ static void probe_x86_cpuid(
             if (vlen < 512) vlen = 512;
         }
         if (os_avx512 && (ebx & (1u << 17))) feats = enif_make_list_cell(env, make_bin(env, "avx512dq"), feats);
+        if (os_avx512 && (ebx & (1u << 21))) feats = enif_make_list_cell(env, make_bin(env, "avx512_ifma"), feats);
         if (os_avx512 && (ebx & (1u << 28))) feats = enif_make_list_cell(env, make_bin(env, "avx512cd"), feats);
         if (os_avx512 && (ebx & (1u << 30))) feats = enif_make_list_cell(env, make_bin(env, "avx512bw"), feats);
         if (os_avx512 && (ebx & (1u << 31))) feats = enif_make_list_cell(env, make_bin(env, "avx512vl"), feats);
+        if (os_avx512 && (ecx & (1u << 1)))  feats = enif_make_list_cell(env, make_bin(env, "avx512_vbmi"), feats);
+        if (os_avx512 && (ecx & (1u << 6)))  feats = enif_make_list_cell(env, make_bin(env, "avx512_vbmi2"), feats);
+        if (ecx & (1u << 8))                 feats = enif_make_list_cell(env, make_bin(env, "gfni"), feats);
+        if (os_avx && (ecx & (1u << 9)))     feats = enif_make_list_cell(env, make_bin(env, "vaes"), feats);
+        if (os_avx && (ecx & (1u << 10)))    feats = enif_make_list_cell(env, make_bin(env, "vpclmulqdq"), feats);
         if (os_avx512 && (ecx & (1u << 11))) feats = enif_make_list_cell(env, make_bin(env, "avx512_vnni"), feats);
+        if (os_avx512 && (ecx & (1u << 12))) feats = enif_make_list_cell(env, make_bin(env, "avx512_bitalg"), feats);
+        if (os_avx512 && (ecx & (1u << 14))) feats = enif_make_list_cell(env, make_bin(env, "avx512_vpopcntdq"), feats);
         if (os_avx512 && (edx & (1u << 23))) feats = enif_make_list_cell(env, make_bin(env, "avx512_fp16"), feats);
         if (os_amx && (edx & (1u << 24)))    feats = enif_make_list_cell(env, make_bin(env, "amx_tile"), feats);
         if (os_amx && (edx & (1u << 22)))    feats = enif_make_list_cell(env, make_bin(env, "amx_bf16"), feats);
@@ -216,8 +224,13 @@ static void probe_x86_cpuid(
 
         if (max_sub >= 1) {
             __cpuid_count(7, 1, eax, ebx, ecx, edx);
+            if (os_avx && (eax & (1u << 0)))     feats = enif_make_list_cell(env, make_bin(env, "sha512"), feats);
+            if (os_avx && (eax & (1u << 1)))     feats = enif_make_list_cell(env, make_bin(env, "sm3"), feats);
+            if (os_avx && (eax & (1u << 2)))     feats = enif_make_list_cell(env, make_bin(env, "sm4"), feats);
             if (os_avx && (eax & (1u << 4)))     feats = enif_make_list_cell(env, make_bin(env, "avx_vnni"), feats);
             if (os_avx512 && (eax & (1u << 5)))  feats = enif_make_list_cell(env, make_bin(env, "avx512_bf16"), feats);
+            if (os_amx && (eax & (1u << 21)))    feats = enif_make_list_cell(env, make_bin(env, "amx_fp16"), feats);
+            if (os_avx && (eax & (1u << 23)))    feats = enif_make_list_cell(env, make_bin(env, "avx_ifma"), feats);
             if (os_avx512 && (edx & (1u << 19)) && max_leaf >= 0x24u) {
                 unsigned int a24 = 0, b24 = 0, c24 = 0, d24 = 0;
                 __cpuid_count(0x24u, 0, a24, b24, c24, d24);
@@ -682,10 +695,15 @@ static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
         {"hw.optional.arm.FEAT_SHA512", "sha512"},
         {"hw.optional.arm.FEAT_BTI", "bti"},
         {"hw.optional.arm.FEAT_PAuth", "paca"},
+        {"hw.optional.arm.FEAT_PAuth2", "pauth2"},
+        {"hw.optional.arm.FEAT_FPAC", "fpac"},
         {"hw.optional.arm.FEAT_MTE", "mte"},
         {"hw.optional.arm.FEAT_MTE2", "mte2"},
+        {"hw.optional.arm.FEAT_MTE3", "mte3"},
+        {"hw.optional.arm.FEAT_MTE4", "mte4"},
         {"hw.optional.arm.FEAT_SVE", "sve"},
         {"hw.optional.arm.FEAT_SVE2", "sve2"},
+        {"hw.optional.arm.FEAT_SVE_B16B16", "sve_b16b16"},
         {"hw.optional.arm.FEAT_SME", "sme"},
         {"hw.optional.arm.FEAT_SME2", "sme2"},
         {"hw.optional.arm.FEAT_SME2p1", "sme2p1"},
@@ -693,8 +711,29 @@ static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
         {"hw.optional.arm.FEAT_SME_I16I64", "sme_i16i64"},
         {"hw.optional.arm.FEAT_SME_F16F16", "sme_f16f16"},
         {"hw.optional.arm.FEAT_SME_B16B16", "sme_b16b16"},
+        {"hw.optional.arm.SME_I8I32", "sme_i8i32"},
+        {"hw.optional.arm.SME_I16I32", "sme_i16i32"},
+        {"hw.optional.arm.SME_BI32I32", "sme_bi32i32"},
+        {"hw.optional.arm.SME_F16F32", "sme_f16f32"},
+        {"hw.optional.arm.SME_B16F32", "sme_b16f32"},
+        {"hw.optional.arm.SME_F32F32", "sme_f32f32"},
+        {"hw.optional.arm.FEAT_SME_F8F16", "sme_f8f16"},
+        {"hw.optional.arm.FEAT_SME_F8F32", "sme_f8f32"},
+        {"hw.optional.arm.FEAT_SME_LUTv2", "sme_lutv2"},
+        {"hw.optional.arm.FEAT_FP8", "fp8"},
+        {"hw.optional.arm.FEAT_FPMR", "fpmr"},
+        {"hw.optional.arm.FEAT_LUT", "lut"},
+        {"hw.optional.arm.FEAT_FAMINMAX", "faminmax"},
         {"hw.optional.arm.FEAT_F32MM", "f32mm"},
         {"hw.optional.arm.FEAT_F64MM", "f64mm"},
+        {"hw.optional.arm.FEAT_RDM", "rdm"},
+        {"hw.optional.arm.FEAT_DPB", "dpb"},
+        {"hw.optional.arm.FEAT_DPB2", "dpb2"},
+        {"hw.optional.arm.FEAT_AFP", "afp"},
+        {"hw.optional.arm.FEAT_RPRES", "rpres"},
+        {"hw.optional.arm.FEAT_CSSC", "cssc"},
+        {"hw.optional.arm.FEAT_HBC", "hbc"},
+        {"hw.optional.arm.FEAT_WFxT", "wfxt"},
         {"hw.optional.arm.FEAT_DIT", "dit"},
         {"hw.optional.arm.FEAT_SB", "sb"},
         {"hw.optional.arm.FEAT_SSBS", "ssbs"},

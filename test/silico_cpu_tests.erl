@@ -811,6 +811,189 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
     ?assert(lists:member(v1_0, maps:get(features, IsaR))),
     ?assertEqual(<<"rva23u64">>, maps:get(profile, IsaR)).
 
+isa_extended_x86_64_features_test() ->
+    %% Linux x86_64 Leaf 7.0 & 7.1 compute/crypto/matrix flags (NIF + /proc/cpuinfo parity)
+    ProcFlags = <<"processor\t: 0\nflags\t\t: sse sse2 pni ssse3 sse4_1 sse4_2 cx16 lahf_lm movbe xsave "
+                  "abm popcnt avx avx2 fma bmi1 bmi2 f16c avx512f avx512dq avx512cd avx512bw avx512vl "
+                  "avx512ifma avx512vbmi avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg "
+                  "avx512_vpopcntdq avx512_bf16 avx_vnni sha512 sm3 sm4 avx_ifma amx_tile amx_fp16\n">>,
+    NifFeats = [
+        <<"sse">>, <<"sse2">>, <<"sse3">>, <<"ssse3">>, <<"sse4_1">>, <<"sse4_2">>,
+        <<"cx16">>, <<"lahf_lm">>, <<"movbe">>, <<"xsave">>, <<"lzcnt">>, <<"popcnt">>,
+        <<"avx">>, <<"avx2">>, <<"fma">>, <<"bmi1">>, <<"bmi2">>, <<"f16c">>,
+        <<"avx512f">>, <<"avx512dq">>, <<"avx512cd">>, <<"avx512bw">>, <<"avx512vl">>,
+        <<"avx512_ifma">>, <<"avx512_vbmi">>, <<"avx512_vbmi2">>, <<"gfni">>, <<"vaes">>,
+        <<"vpclmulqdq">>, <<"avx512_vnni">>, <<"avx512_bitalg">>, <<"avx512_vpopcntdq">>,
+        <<"avx512_bf16">>, <<"avx_vnni">>, <<"sha512">>, <<"sm3">>, <<"sm4">>,
+        <<"avx_ifma">>, <<"amx_tile">>, <<"amx_fp16">>
+    ],
+    BaseCpu = [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}],
+    IsaNif = maps:get(isa, silico_cpu:normalize_raw(#{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        proc_cpuinfo => ProcFlags, isa_features => NifFeats, beam_cpus => BaseCpu
+    }, nif)),
+    IsaPure = maps:get(isa, silico_cpu:normalize_raw(#{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        proc_cpuinfo => ProcFlags, beam_cpus => BaseCpu
+    }, pure_erlang)),
+    ?assertEqual(maps:get(features, IsaNif), maps:get(features, IsaPure)),
+    ?assertEqual(<<"x86-64-v4">>, maps:get(profile, IsaNif)),
+    ?assertEqual(512, maps:get(vlen_bits, IsaNif)),
+    ExpectedNew = [
+        avx512_ifma, avx512_vbmi, avx512_vbmi2, avx512_bitalg, avx512_vpopcntdq,
+        gfni, vaes, vpclmulqdq, sha512, sm3, sm4, avx_ifma, amx_fp16
+    ],
+    lists:foreach(fun(F) -> ?assert(lists:member(F, maps:get(features, IsaNif))) end, ExpectedNew),
+
+    %% Darwin x86_64 lazy AVX-512 sysctls + leaf7 crypto tokens
+    SampleIntelExt = <<
+        "hw.pagesize: 4096\n"
+        "hw.logicalcpu: 4\n"
+        "hw.physicalcpu: 4\n"
+        "hw.packages: 1\n"
+        "machdep.cpu.features: SSE SSE2 SSE3 SSSE3 SSE4.1 SSE4.2 POPCNT CX16 AVX1.0 FMA F16C MOVBE XSAVE\n"
+        "machdep.cpu.leaf7_features: AVX2 BMI1 BMI2 GFNI VAES VPCLMULQDQ\n"
+        "machdep.cpu.extfeatures: LAHF LZCNT\n"
+        "hw.optional.avx512f: 1\n"
+        "hw.optional.avx512dq: 1\n"
+        "hw.optional.avx512ifma: 1\n"
+        "hw.optional.avx512cd: 1\n"
+        "hw.optional.avx512bw: 1\n"
+        "hw.optional.avx512vl: 1\n"
+        "hw.optional.avx512vbmi: 1\n"
+        "hw.optional.avx512vbmi2: 1\n"
+        "hw.optional.avx512bitalg: 1\n"
+        "hw.optional.avx512vpopcntdq: 1\n"
+    >>,
+    {ok, RawIntelExt} = silico_cpu_darwin_pure:parse_sysctl_output(
+        SampleIntelExt, #{os => macos, arch => x86_64, endian => little, ptr_bits => 64}
+    ),
+    IntelFeats = maps:get(features, maps:get(isa, silico_cpu:normalize_raw(RawIntelExt, pure_erlang))),
+    lists:foreach(
+        fun(F) -> ?assert(lists:member(F, IntelFeats)) end,
+        [avx512_ifma, avx512_vbmi, avx512_vbmi2, avx512_bitalg, avx512_vpopcntdq, gfni, vaes, vpclmulqdq]
+    ).
+
+isa_extended_arm64_hwcap_and_darwin_test() ->
+    %% Verify 1:1 parity between Linux ARM64 HWCAP/HWCAP2 bits and /proc/cpuinfo feature strings
+    Hw1 =
+        (1 bsl 1) bor (1 bsl 12) bor (1 bsl 16) bor (1 bsl 31) bor
+        (1 bsl 35) bor (1 bsl 36) bor (1 bsl 37) bor (1 bsl 41) bor (1 bsl 42),
+    Hw2 =
+        (1 bsl 0) bor (1 bsl 16) bor (1 bsl 20) bor (1 bsl 21) bor (1 bsl 22) bor
+        (1 bsl 26) bor (1 bsl 27) bor (1 bsl 28) bor (1 bsl 29) bor (1 bsl 30) bor
+        (1 bsl 31) bor (1 bsl 33) bor (1 bsl 34) bor (1 bsl 36) bor (1 bsl 39) bor
+        (1 bsl 40) bor (1 bsl 43) bor (1 bsl 44) bor (1 bsl 45) bor (1 bsl 46) bor
+        (1 bsl 47) bor (1 bsl 48) bor (1 bsl 49) bor (1 bsl 50) bor (1 bsl 51) bor
+        (1 bsl 52) bor (1 bsl 53) bor (1 bsl 54) bor (1 bsl 55) bor (1 bsl 56) bor
+        (1 bsl 57) bor (1 bsl 58) bor (1 bsl 59) bor (1 bsl 60) bor (1 bsl 61) bor
+        (1 bsl 62),
+    ProcArm =
+        <<"processor\t: 0\nFeatures\t: asimd asimdrdm dcpop pacg f8mm8 f8mm4 svef16mm sve2p2 sme2p2 "
+          "dcpodp rng afp rpres mte3 smei8i32 smef16f32 smeb16f32 smef32f32 smefa64 wfxt sveebf16 "
+          "cssc sve2p1 smei16i32 smebi32i32 mops hbc sveb16b16 lrcpc3 lse128 fpmr lut faminmax "
+          "f8cvt f8fma f8dp4 f8dp2 f8e4m3 f8e5m2 smelutv2 smef8f16 smef8f32 smesf8fma smesf8dp4 smesf8dp2\n">>,
+    BaseCpu = [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}],
+    FeatsHwcap = maps:get(features, maps:get(isa, silico_cpu:normalize_raw(#{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        linux_hwcap => Hw1, linux_hwcap2 => Hw2, beam_cpus => BaseCpu
+    }, nif))),
+    FeatsProc = maps:get(features, maps:get(isa, silico_cpu:normalize_raw(#{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        proc_cpuinfo => ProcArm, beam_cpus => BaseCpu
+    }, pure_erlang))),
+    ?assertEqual(FeatsHwcap, FeatsProc),
+    lists:foreach(
+        fun(F) -> ?assert(lists:member(F, FeatsHwcap)) end,
+        [rdm, dpb, dpb2, pacg, rng, afp, rpres, mte3, wfxt, cssc, mops, hbc, rcpc3, lse128,
+         sve2p1, sve2p2, sve_ebf16, sve_b16b16, sve_f16mm, sme2p2, sme_fa64, sme_i8i32,
+         sme_i16i32, sme_bi32i32, sme_f16f32, sme_b16f32, sme_f32f32, sme_f8f16, sme_f8f32,
+         sme_lutv2, sme_sf8fma, sme_sf8dp4, sme_sf8dp2, fpmr, lut, faminmax, f8cvt, f8fma,
+         f8dp4, f8dp2, f8e4m3, f8e5m2, f8mm8, f8mm4]
+    ),
+
+    %% Darwin aarch64 extended hw.optional.arm.* sysctls
+    SampleMacArm = <<
+        "hw.pagesize: 16384\n"
+        "hw.logicalcpu: 8\n"
+        "hw.physicalcpu: 8\n"
+        "hw.packages: 1\n"
+        "hw.optional.neon: 1\n"
+        "hw.optional.arm.FEAT_PAuth2: 1\n"
+        "hw.optional.arm.FEAT_FPAC: 1\n"
+        "hw.optional.arm.FEAT_MTE3: 1\n"
+        "hw.optional.arm.FEAT_MTE4: 1\n"
+        "hw.optional.arm.FEAT_RDM: 1\n"
+        "hw.optional.arm.FEAT_DPB: 1\n"
+        "hw.optional.arm.FEAT_DPB2: 1\n"
+        "hw.optional.arm.FEAT_AFP: 1\n"
+        "hw.optional.arm.FEAT_RPRES: 1\n"
+        "hw.optional.arm.FEAT_CSSC: 1\n"
+        "hw.optional.arm.FEAT_HBC: 1\n"
+        "hw.optional.arm.FEAT_WFxT: 1\n"
+        "hw.optional.arm.FEAT_SVE_B16B16: 1\n"
+        "hw.optional.arm.SME_I8I32: 1\n"
+        "hw.optional.arm.SME_I16I32: 1\n"
+        "hw.optional.arm.SME_BI32I32: 1\n"
+        "hw.optional.arm.SME_F16F32: 1\n"
+        "hw.optional.arm.SME_B16F32: 1\n"
+        "hw.optional.arm.SME_F32F32: 1\n"
+        "hw.optional.arm.FEAT_SME_F8F16: 1\n"
+        "hw.optional.arm.FEAT_SME_F8F32: 1\n"
+        "hw.optional.arm.FEAT_SME_LUTv2: 1\n"
+        "hw.optional.arm.FEAT_FP8: 1\n"
+        "hw.optional.arm.FEAT_FPMR: 1\n"
+        "hw.optional.arm.FEAT_LUT: 1\n"
+        "hw.optional.arm.FEAT_FAMINMAX: 1\n"
+    >>,
+    {ok, RawMacArm} = silico_cpu_darwin_pure:parse_sysctl_output(
+        SampleMacArm, #{os => macos, arch => aarch64, endian => little, ptr_bits => 64}
+    ),
+    MacFeats = maps:get(features, maps:get(isa, silico_cpu:normalize_raw(RawMacArm, pure_erlang))),
+    lists:foreach(
+        fun(F) -> ?assert(lists:member(F, MacFeats)) end,
+        [pauth2, fpac, mte3, mte4, rdm, dpb, dpb2, afp, rpres, cssc, hbc, wfxt, sve_b16b16,
+         sme_i8i32, sme_i16i32, sme_bi32i32, sme_f16f32, sme_b16f32, sme_f32f32,
+         sme_f8f16, sme_f8f32, sme_lutv2, fp8, fpmr, lut, faminmax]
+    ).
+
+isa_extended_riscv_and_rv32_test() ->
+    BaseCpu = [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}],
+    Rv64Isa =
+        <<"processor\t: 0\nisa\t\t: rv64imafdcvbh_za64rs_zaamo_zabha_zacas_zalasr_zalrsc_zawrs_"
+          "zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zca_zcb_zcd_zcmop_zfa_zfbfmin_zfh_zfhmin_"
+          "zic64b_zicbom_zicbop_zicboz_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_"
+          "zk_zkn_zknd_zkne_zknh_zkr_zks_zksed_zksh_zkt_ztso_"
+          "zvbb_zvbc_zve64d_zvfbfmin_zvfbfwma_zvfh_zvfhmin_zvkb_zvkg_zvkn_zvknc_zvkned_zvkng_"
+          "zvknha_zvknhb_zvks_zvksc_zvksed_zvksg_zvksh_zvkt_xsmtmat_xsfvcp\n">>,
+    Isa64 = maps:get(isa, silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        proc_cpuinfo => Rv64Isa, beam_cpus => BaseCpu
+    }, pure_erlang)),
+    Feats64 = maps:get(features, Isa64),
+    ?assertEqual(<<"rva23u64">>, maps:get(profile, Isa64)),
+    lists:foreach(
+        fun(F) -> ?assert(lists:member(F, Feats64)) end,
+        [rvb, rvh, v1_0, za64rs, zaamo, zabha, zacas, zalasr, zalrsc, zawrs,
+         zba, zbb, zbc, zbkb, zbkc, zbkx, zbs, zca, zcb, zcd, zcmop, zfa, zfbfmin, zfh, zfhmin,
+         zic64b, zicbom, zicbop, zicboz, zicntr, zicond, zicsr, zifencei, zihintntl, zihintpause,
+         zihpm, zimop, zk, zkn, zknd, zkne, zknh, zkr, zks, zksed, zksh, zkt, ztso,
+         zvbb, zvbc, zve64d, zvfbfmin, zvfbfwma, zvfh, zvfhmin, zvkb, zvkg, zvkn, zvknc,
+         zvkned, zvkng, zvknha, zvknhb, zvks, zvksc, zvksed, zvksg, zvksh, zvkt]
+    ),
+    ?assertEqual([<<"sifive.xsfvcp">>, <<"spacemit.xsmtmat">>], maps:get(vendor_extensions, Isa64)),
+
+    %% riscv32 support with zcf + zve32f + generic vendor x* extension
+    Isa32 = maps:get(isa, silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv32, endian => little, ptr_bits => 32,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv32imafdc_zba_zbb_zbs_zcf_zve32f_xcustom\n">>,
+        beam_cpus => BaseCpu
+    }, pure_erlang)),
+    Feats32 = maps:get(features, Isa32),
+    ?assertNot(maps:is_key(profile, Isa32)),
+    lists:foreach(fun(F) -> ?assert(lists:member(F, Feats32)) end, [rvi, rvm, rva, rvf, rvd, rvc, zba, zbb, zbs, zcf, zve32f]),
+    ?assertEqual([<<"xcustom">>], maps:get(vendor_extensions, Isa32)).
+
 wasm_virtual_cpu_fallback_test() ->
     ?assertEqual({wasm32, true}, silico_cpu_beam:detect_arch("wasm32-unknown-wasi")),
     ?assertEqual({wasm64, true}, silico_cpu_beam:detect_arch("wasm64-unknown-wasi")),

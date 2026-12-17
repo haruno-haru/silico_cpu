@@ -87,10 +87,15 @@ exec_sysctl() ->
         "hw.optional.amx_version",
         "hw.optional.avx512f",
         "hw.optional.avx512dq",
+        "hw.optional.avx512ifma",
         "hw.optional.avx512cd",
         "hw.optional.avx512bw",
         "hw.optional.avx512vl",
-        "hw.optional.avx512vnni"
+        "hw.optional.avx512vbmi",
+        "hw.optional.avx512vbmi2",
+        "hw.optional.avx512vnni",
+        "hw.optional.avx512bitalg",
+        "hw.optional.avx512vpopcntdq"
     ],
     try
         Port = erlang:open_port(
@@ -251,13 +256,26 @@ extract_darwin_isa(aarch64, KV) ->
         {<<"hw.optional.arm.FEAT_I8MM">>, <<"i8mm">>},
         {<<"hw.optional.arm.FEAT_BTI">>, <<"bti">>},
         {<<"hw.optional.arm.FEAT_PAuth">>, <<"paca">>},
+        {<<"hw.optional.arm.FEAT_PAuth2">>, <<"pauth2">>},
+        {<<"hw.optional.arm.FEAT_FPAC">>, <<"fpac">>},
         {<<"hw.optional.arm.FEAT_MTE">>, <<"mte">>},
         {<<"hw.optional.arm.FEAT_MTE2">>, <<"mte2">>},
+        {<<"hw.optional.arm.FEAT_MTE3">>, <<"mte3">>},
+        {<<"hw.optional.arm.FEAT_MTE4">>, <<"mte4">>},
+        {<<"hw.optional.arm.FEAT_RDM">>, <<"rdm">>},
+        {<<"hw.optional.arm.FEAT_DPB">>, <<"dpb">>},
+        {<<"hw.optional.arm.FEAT_DPB2">>, <<"dpb2">>},
+        {<<"hw.optional.arm.FEAT_AFP">>, <<"afp">>},
+        {<<"hw.optional.arm.FEAT_RPRES">>, <<"rpres">>},
+        {<<"hw.optional.arm.FEAT_CSSC">>, <<"cssc">>},
+        {<<"hw.optional.arm.FEAT_HBC">>, <<"hbc">>},
+        {<<"hw.optional.arm.FEAT_WFxT">>, <<"wfxt">>},
         {<<"hw.optional.arm.FEAT_SB">>, <<"sb">>},
         {<<"hw.optional.arm.FEAT_DIT">>, <<"dit">>},
         {<<"hw.optional.arm.FEAT_SSBS">>, <<"ssbs">>},
         {<<"hw.optional.arm.FEAT_SVE">>, <<"sve">>},
         {<<"hw.optional.arm.FEAT_SVE2">>, <<"sve2">>},
+        {<<"hw.optional.arm.FEAT_SVE_B16B16">>, <<"sve_b16b16">>},
         {<<"hw.optional.arm.FEAT_F32MM">>, <<"f32mm">>},
         {<<"hw.optional.arm.FEAT_F64MM">>, <<"f64mm">>},
         {<<"hw.optional.arm.FEAT_SME">>, <<"sme">>},
@@ -266,7 +284,20 @@ extract_darwin_isa(aarch64, KV) ->
         {<<"hw.optional.arm.FEAT_SME_F64F64">>, <<"sme_f64f64">>},
         {<<"hw.optional.arm.FEAT_SME_I16I64">>, <<"sme_i16i64">>},
         {<<"hw.optional.arm.FEAT_SME_F16F16">>, <<"sme_f16f16">>},
-        {<<"hw.optional.arm.FEAT_SME_B16B16">>, <<"sme_b16b16">>}
+        {<<"hw.optional.arm.FEAT_SME_B16B16">>, <<"sme_b16b16">>},
+        {<<"hw.optional.arm.SME_I8I32">>, <<"sme_i8i32">>},
+        {<<"hw.optional.arm.SME_I16I32">>, <<"sme_i16i32">>},
+        {<<"hw.optional.arm.SME_BI32I32">>, <<"sme_bi32i32">>},
+        {<<"hw.optional.arm.SME_F16F32">>, <<"sme_f16f32">>},
+        {<<"hw.optional.arm.SME_B16F32">>, <<"sme_b16f32">>},
+        {<<"hw.optional.arm.SME_F32F32">>, <<"sme_f32f32">>},
+        {<<"hw.optional.arm.FEAT_SME_F8F16">>, <<"sme_f8f16">>},
+        {<<"hw.optional.arm.FEAT_SME_F8F32">>, <<"sme_f8f32">>},
+        {<<"hw.optional.arm.FEAT_SME_LUTv2">>, <<"sme_lutv2">>},
+        {<<"hw.optional.arm.FEAT_FP8">>, <<"fp8">>},
+        {<<"hw.optional.arm.FEAT_FPMR">>, <<"fpmr">>},
+        {<<"hw.optional.arm.FEAT_LUT">>, <<"lut">>},
+        {<<"hw.optional.arm.FEAT_FAMINMAX">>, <<"faminmax">>}
     ],
     Feats = lists:usort([Name || {Key, Name} <- ArmMap, kv_flag(KV, Key)]),
     VendorExts =
@@ -289,10 +320,15 @@ extract_darwin_isa(x86_64, KV) ->
     Avx512Map = [
         {<<"hw.optional.avx512f">>, <<"avx512f">>},
         {<<"hw.optional.avx512dq">>, <<"avx512dq">>},
+        {<<"hw.optional.avx512ifma">>, <<"avx512_ifma">>},
         {<<"hw.optional.avx512cd">>, <<"avx512cd">>},
         {<<"hw.optional.avx512bw">>, <<"avx512bw">>},
         {<<"hw.optional.avx512vl">>, <<"avx512vl">>},
-        {<<"hw.optional.avx512vnni">>, <<"avx512_vnni">>}
+        {<<"hw.optional.avx512vbmi">>, <<"avx512_vbmi">>},
+        {<<"hw.optional.avx512vbmi2">>, <<"avx512_vbmi2">>},
+        {<<"hw.optional.avx512vnni">>, <<"avx512_vnni">>},
+        {<<"hw.optional.avx512bitalg">>, <<"avx512_bitalg">>},
+        {<<"hw.optional.avx512vpopcntdq">>, <<"avx512_vpopcntdq">>}
     ],
     F4 =
         case kv_flag(KV, <<"hw.optional.avx512f">>) of
