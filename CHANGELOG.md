@@ -2,6 +2,13 @@
 
 All notable changes to `silico_cpu` are documented in this file.
 
+## [0.1.3] - 2026-12-18
+
+### Added
+- Expanded `x86_64` CPUID leaf 7.0/7.1 and macOS `sysctl` ISA feature detection (`avx512_ifma`, `avx512_vbmi`, `avx512_vbmi2`, `avx512_bitalg`, `avx512_vpopcntdq`, `gfni`, `vaes`, `vpclmulqdq`, `sha512`, `sm3`, `sm4`, `amx_fp16`, `avx_ifma`).
+- Expanded ARM64 Linux `HWCAP`/`HWCAP2` and macOS Darwin `hw.optional.arm.*` ISA detection (SVE2p1/2p2/crypto/B16B16/F16MM, SME matrix/FP8/LUTv2 sub-features, FP8/FPMR/LUT/FAMINMAX, MTE3/4, PAuth2/FPAC, RDM, DPB/DPB2, LSE128, RCPC3, CSSC, MOPS, RNG) with full C11 NIF and pure-Erlang parity.
+- Expanded RISC-V ISA parsing across `riscv64` and `riscv32` multi-letter `z*` extensions.
+
 ## [0.1.2] - 2026-12-16
 
 ### Added
