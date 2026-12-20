@@ -406,22 +406,32 @@ maybe_put_pos_int(Map, Key, Path) ->
 maybe_put_hex_int(Map, Key, Path) ->
     case read_trimmed_str(Path) of
         {ok, "0x" ++ Hex} ->
-            try list_to_integer(Hex, 16) of
-                V when V > 0 -> Map#{Key => V};
-                _ -> Map
-            catch
-                _:_ -> Map
-            end;
+            maybe_put_hex_digits(Map, Key, Hex);
         {ok, "0X" ++ Hex} ->
-            try list_to_integer(Hex, 16) of
-                V when V > 0 -> Map#{Key => V};
-                _ -> Map
-            catch
-                _:_ -> Map
-            end;
+            maybe_put_hex_digits(Map, Key, Hex);
         _ ->
             Map
     end.
+
+maybe_put_hex_digits(Map, _Key, []) ->
+    Map;
+maybe_put_hex_digits(Map, Key, Hex) ->
+    case lists:all(fun is_hex_digit/1, Hex) of
+        true ->
+            try list_to_integer(Hex, 16) of
+                V when V > 0 -> Map#{Key => V};
+                _ -> Map
+            catch
+                _:_ -> Map
+            end;
+        false ->
+            Map
+    end.
+
+is_hex_digit(C) ->
+    (C >= $0 andalso C =< $9) orelse
+    (C >= $a andalso C =< $f) orelse
+    (C >= $A andalso C =< $F).
 
 maybe_put_trimmed_bin(Map, Key, Path) ->
     case read_trimmed_str(Path) of
@@ -432,16 +442,9 @@ maybe_put_trimmed_bin(Map, Key, Path) ->
 maybe_put_dt_string(Map, Key, Path) ->
     case prim_file:read_file(Path) of
         {ok, Bin} when byte_size(Bin) > 0 ->
-            First =
-                case binary:split(Bin, <<0>>) of
-                    [Head | _] -> Head;
-                    _ -> Bin
-                end,
-            Trimmed = string:trim(First),
-            case Trimmed of
-                <<>> -> Map;
-                B when is_binary(B), byte_size(B) > 0 -> Map#{Key => B};
-                _ -> Map
+            case silico_cpu_normalize:clean_dt_string(Bin) of
+                undefined -> Map;
+                Clean -> Map#{Key => Clean}
             end;
         _ ->
             Map
@@ -563,18 +566,26 @@ apply_auxv(Base0, Arch, Auxv) ->
     end.
 
 maybe_put_auxv_cache_line(Map, Auxv) ->
-    Geoms = [
-        maps:get(l1d_cache_geometry, Auxv, 0),
-        maps:get(l1i_cache_geometry, Auxv, 0),
-        maps:get(l2_cache_geometry, Auxv, 0)
-    ],
-    Lines = [G band 16#ffff || G <- Geoms, is_integer(G), (G band 16#ffff) > 0],
-    case Lines of
-        [Line | _] -> Map#{cache_line_size => Line};
-        [] -> Map
+    case maps:get(cache_line_size, Map, undefined) of
+        N when is_integer(N), N > 0 ->
+            Map;
+        _ ->
+            Geoms = [
+                maps:get(l1d_cache_geometry, Auxv, 0),
+                maps:get(l1i_cache_geometry, Auxv, 0),
+                maps:get(l2_cache_geometry, Auxv, 0)
+            ],
+            Lines = [G band 16#ffff || G <- Geoms, is_integer(G), (G band 16#ffff) > 0],
+            case Lines of
+                [Line | _] -> Map#{cache_line_size => Line};
+                [] -> Map
+            end
     end.
 
 maybe_put_auxv_pos(Map, Key, Val) when is_integer(Val), Val > 0 ->
-    Map#{Key => Val};
+    case maps:get(Key, Map, undefined) of
+        Existing when is_integer(Existing), Existing > 0 -> Map;
+        _ -> Map#{Key => Val}
+    end;
 maybe_put_auxv_pos(Map, _Key, _Val) ->
     Map.

@@ -1126,32 +1126,30 @@ linux_riscv_visionfive2_jh7110_hardware_dump_test() ->
     assert_erts_accepts_sct(Sct).
 
 linux_riscv_heterogeneous_big_little_hart_isa_test() ->
-    %% Heterogeneous RISC-V SoC: 2x SiFive P550 (with V + Zicond) + 2x SiFive U74-MC (no V/Zicond)
+    %% Heterogeneous RISC-V SoC: 2x SiFive P670 (RVV + Zicond) + 2x SiFive P550 (RVA22, no RVV/Zicond)
     %% plus 1 offline S7 monitor core (must be excluded from ISA intersection and perf levels).
     ProcHetero = <<
         "processor\t: 0\n"
         "isa\t\t: rv64imafdc_zba_zbb\n"
-        "uarch\t\t: sifive,p550\n"
+        "uarch\t\t: sifive,p670\n"
         "mvendorid\t: 0x489\n"
-        "marchid\t\t: 0x8000000000000008\n"
         "hart isa\t: rv64imafdcv_zba_zbb_zbs_zicond\n\n"
         "processor\t: 1\n"
         "isa\t\t: rv64imafdc_zba_zbb\n"
-        "uarch\t\t: sifive,p550\n"
+        "uarch\t\t: sifive,p670\n"
         "mvendorid\t: 0x489\n"
-        "marchid\t\t: 0x8000000000000008\n"
         "hart isa\t: rv64imafdcv_zba_zbb_zbs_zicond\n\n"
         "processor\t: 2\n"
         "isa\t\t: rv64imafdc_zba_zbb\n"
-        "uarch\t\t: sifive,u74-mc\n"
+        "uarch\t\t: sifive,p550\n"
         "mvendorid\t: 0x489\n"
-        "marchid\t\t: 0x8000000000000007\n"
+        "marchid\t\t: 0x8000000000000008\n"
         "hart isa\t: rv64imafdc_zba_zbb_zbs\n\n"
         "processor\t: 3\n"
         "isa\t\t: rv64imafdc_zba_zbb\n"
-        "uarch\t\t: sifive,u74-mc\n"
+        "uarch\t\t: sifive,p550\n"
         "mvendorid\t: 0x489\n"
-        "marchid\t\t: 0x8000000000000007\n"
+        "marchid\t\t: 0x8000000000000008\n"
         "hart isa\t: rv64imafdc_zba_zbb_zbs\n\n"
         "processor\t: 4\n"
         "isa\t\t: rv64imac_zba_zbb\n"
@@ -1186,15 +1184,15 @@ linux_riscv_heterogeneous_big_little_hart_isa_test() ->
     #{host := Host, isa := Isa, topology := T} = Topo,
     ?assertEqual(<<"SiFive">>, maps:get(vendor, Host)),
     %% Without dt_model or model name, brand falls back to fastest tier microarch
-    ?assertEqual(<<"SiFive P550">>, maps:get(brand, Host)),
+    ?assertEqual(<<"SiFive P670">>, maps:get(brand, Host)),
     ?assertEqual(true, maps:get(is_hybrid, T)),
     ?assertEqual(4, maps:get(logical_cpus, T)),
     [Pl0, Pl1] = maps:get(perf_levels, T),
     ?assertEqual(performance, maps:get(role, Pl0)),
-    ?assertEqual(<<"SiFive P550">>, maps:get(microarch, Pl0)),
+    ?assertEqual(<<"SiFive P670">>, maps:get(microarch, Pl0)),
     ?assertEqual([0, 1], maps:get(cpu_ids, Pl0)),
     ?assertEqual(efficiency, maps:get(role, Pl1)),
-    ?assertEqual(<<"SiFive U74-MC">>, maps:get(microarch, Pl1)),
+    ?assertEqual(<<"SiFive P550">>, maps:get(microarch, Pl1)),
     ?assertEqual([2, 3], maps:get(cpu_ids, Pl1)),
     %% Online hart isa intersection keeps zbs/rvf/rvd (offline S7 excluded) and drops v1_0/zicond
     Feats = maps:get(features, Isa),
@@ -1209,7 +1207,15 @@ linux_riscv_heterogeneous_big_little_hart_isa_test() ->
     NoCapCpus = [maps:remove(capacity, C) || C <- maps:get(linux_cpus, Raw)],
     TopoNoCap = silico_cpu:normalize_raw(Raw#{linux_cpus => NoCapCpus}, pure_erlang),
     ?assertEqual(true, maps:get(is_hybrid, maps:get(topology, TopoNoCap))),
-    ?assertEqual(2, length(maps:get(perf_levels, maps:get(topology, TopoNoCap)))).
+    ?assertEqual(2, length(maps:get(perf_levels, maps:get(topology, TopoNoCap)))),
+    %% Multi-tier topology must suppress process-global auxv cache-size fallback
+    TopoHeteroAuxv = silico_cpu:normalize_raw(
+        Raw#{l1i_bytes => 32768, l1d_bytes => 32768, l2_bytes => 2097152},
+        pure_erlang
+    ),
+    [HPl0, HPl1] = maps:get(perf_levels, maps:get(topology, TopoHeteroAuxv)),
+    ?assertNot(maps:is_key(l1d_bytes, HPl0)),
+    ?assertNot(maps:is_key(l1d_bytes, HPl1)).
 
 linux_riscv_auxv_hwprobe_and_metadata_fallbacks_test() ->
     %% 1. Real VisionFive 2 auxv binary without /proc/cpuinfo or sysfs cache/
@@ -1324,6 +1330,354 @@ linux_riscv_auxv_hwprobe_and_metadata_fallbacks_test() ->
         dt_model => <<"ARM64 SBC Board">>
     }, pure_erlang),
     ?assertNot(maps:is_key(brand, maps:get(host, TopoArmDt))).
+
+linux_riscv_offline_hwprobe_and_incomplete_cpuinfo_test() ->
+    %% 1. Offline CPU parity: /proc/cpuinfo only lists online CPU 0; CPU 3 is offline.
+    %%    NIF hwprobe IDs must NOT label offline CPU 3, preserving strict NIF/pure_erlang parity.
+    ProcOnlyOnline = <<
+        "processor\t: 0\n"
+        "isa\t\t: rv64imafdc_zba_zbb\n"
+        "uarch\t\t: sifive,u74-mc\n"
+        "mvendorid\t: 0x489\n"
+        "marchid\t\t: 0x8000000000000007\n"
+    >>,
+    RawPureOff = #{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => 0, caches => []},
+            #{id => 3, online => false, schedulable => false, package_id => 0, die_id => 0, core_id => 3, caches => []}
+        ],
+        proc_cpuinfo => ProcOnlyOnline
+    },
+    RawNifOff = RawPureOff#{
+        riscv_mvendorid => 16#489,
+        riscv_marchid => 16#8000000000000007
+    },
+    TopoPureOff = silico_cpu:normalize_raw(RawPureOff, pure_erlang),
+    TopoNifOff = silico_cpu:normalize_raw(RawNifOff, nif),
+    ?assertEqual(maps:remove(probe, TopoPureOff), maps:remove(probe, TopoNifOff)),
+    {ok, Cpu0Off} = silico_cpu:logical_cpu(TopoNifOff, 0),
+    {ok, Cpu3Off} = silico_cpu:logical_cpu(TopoNifOff, 3),
+    ?assertEqual(<<"SiFive U74-MC">>, maps:get(microarch, Cpu0Off)),
+    ?assertNot(maps:is_key(microarch, Cpu3Off)),
+
+    %% Even when /proc/cpuinfo is empty, offline CPUs never inherit online harts' hwprobe microarch.
+    TopoNifEmptyProc = silico_cpu:normalize_raw(RawNifOff#{proc_cpuinfo => <<>>}, nif),
+    {ok, Cpu0NoProc} = silico_cpu:logical_cpu(TopoNifEmptyProc, 0),
+    {ok, Cpu3NoProc} = silico_cpu:logical_cpu(TopoNifEmptyProc, 3),
+    ?assertEqual(<<"SiFive 7-Series">>, maps:get(microarch, Cpu0NoProc)),
+    ?assertNot(maps:is_key(microarch, Cpu3NoProc)),
+
+    %% 2. Incomplete online-CPU /proc/cpuinfo coverage must not drop unmatched online CPUs.
+    ProcMissingCpu1 = <<
+        "processor\t: 0\n"
+        "isa\t\t: rv64imac\n"
+        "hart isa\t: rv64imacv\n\n"
+        "isa\t\t: rv64imac\n"
+    >>,
+    TopoIncompNoAuxv = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true, caches => []},
+            #{id => 1, online => true, schedulable => true, caches => []}
+        ],
+        proc_cpuinfo => ProcMissingCpu1
+    }, pure_erlang),
+    ?assertEqual([], maps:get(features, maps:get(isa, TopoIncompNoAuxv))),
+
+    %% With AT_HWCAP present, incomplete /proc/cpuinfo falls back cleanly to kernel baseline.
+    TopoIncompAuxv = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112d,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true, caches => []},
+            #{id => 1, online => true, schedulable => true, caches => []}
+        ],
+        proc_cpuinfo => ProcMissingCpu1
+    }, pure_erlang),
+    ?assertEqual([rva, rvc, rvd, rvf, rvi, rvm], maps:get(features, maps:get(isa, TopoIncompAuxv))),
+    ?assertNot(silico_cpu:has_feature(TopoIncompAuxv, v1_0)),
+
+    %% 3. Offline-only /proc/cpuinfo blocks must never leak into online ISA features.
+    TopoOfflineOnly = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true, caches => []},
+            #{id => 1, online => true, schedulable => true, caches => []},
+            #{id => 4, online => false, schedulable => false, caches => []}
+        ],
+        proc_cpuinfo => <<"processor\t: 4\nisa\t\t: rv64imac\n">>
+    }, pure_erlang),
+    ?assertEqual([], maps:get(features, maps:get(isa, TopoOfflineOnly))).
+
+linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
+    %% 1. RVV disabled for process (AT_HWCAP bit 21 = 0): strip v1_0 and zv* on both /proc and hwprobe.
+    ProcRvv = <<"processor\t: 0\nisa\t\t: rv64imafdcv_zba_zbb_zbs_zicond_zvbb_zve64d_zvfhmin\n">>,
+    Cpu0 = [#{id => 0, online => true, schedulable => true, caches => []}],
+    TopoProcDisabled = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112d,
+        linux_cpus => Cpu0,
+        proc_cpuinfo => ProcRvv
+    }, pure_erlang),
+    ?assertNot(silico_cpu:has_feature(TopoProcDisabled, v1_0)),
+    ?assertNot(silico_cpu:has_feature(TopoProcDisabled, zvbb)),
+    ?assertNot(silico_cpu:has_feature(TopoProcDisabled, zve64d)),
+    ?assertNot(silico_cpu:has_feature(TopoProcDisabled, zvfhmin)),
+    ?assert(silico_cpu:has_feature(TopoProcDisabled, zicond)),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoProcDisabled))),
+
+    TopoHwprobeDisabled = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112d,
+        riscv_hwprobe_features => [
+            <<"rvi">>, <<"rvm">>, <<"rva">>, <<"rvf">>, <<"rvd">>, <<"rvc">>,
+            <<"v1_0">>, <<"zvbb">>, <<"zve64d">>, <<"zicond">>
+        ],
+        linux_cpus => Cpu0
+    }, nif),
+    ?assertNot(silico_cpu:has_feature(TopoHwprobeDisabled, v1_0)),
+    ?assertNot(silico_cpu:has_feature(TopoHwprobeDisabled, zvbb)),
+    ?assertNot(silico_cpu:has_feature(TopoHwprobeDisabled, zve64d)),
+    ?assert(silico_cpu:has_feature(TopoHwprobeDisabled, zicond)),
+
+    %% 2. RVV enabled for process (AT_HWCAP bit 21 = 1): preserve v1_0 and zv* extensions.
+    HwcapWithV = 16#112d bor (1 bsl 21),
+    TopoProcEnabled = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => HwcapWithV,
+        linux_cpus => Cpu0,
+        proc_cpuinfo => ProcRvv
+    }, pure_erlang),
+    ?assert(silico_cpu:has_feature(TopoProcEnabled, v1_0)),
+    ?assert(silico_cpu:has_feature(TopoProcEnabled, zvbb)),
+    ?assert(silico_cpu:has_feature(TopoProcEnabled, zve64d)),
+    ?assert(silico_cpu:has_feature(TopoProcEnabled, zvfhmin)),
+    ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoProcEnabled))),
+
+    %% Embedded zve32f-only RV32 core (no full V) preserves zve32f when AT_HWCAP lacks V bit.
+    TopoZveOnly = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv32, endian => little, ptr_bits => 32,
+        linux_hwcap => 16#112d,
+        linux_cpus => Cpu0,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv32imafdc_zve32f\n">>
+    }, pure_erlang),
+    ?assert(silico_cpu:has_feature(TopoZveOnly, zve32f)),
+    ?assertNot(silico_cpu:has_feature(TopoZveOnly, v1_0)),
+
+    %% 3. AT_HWCAP bit 7 is not defined upstream (no rvh); bit 1 (B) implies zba/zbb/zbs consistently.
+    TopoBit7 = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#80,
+        linux_cpus => Cpu0
+    }, pure_erlang),
+    ?assertEqual([], maps:get(features, maps:get(isa, TopoBit7))),
+
+    TopoHwcapB = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112f,
+        linux_cpus => Cpu0
+    }, pure_erlang),
+    TopoProcB = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => Cpu0,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdcb\n">>
+    }, pure_erlang),
+    TopoHwprobeB = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => Cpu0,
+        riscv_hwprobe_features => [<<"rvi">>, <<"rvm">>, <<"rva">>, <<"rvf">>, <<"rvd">>, <<"rvc">>, <<"rvb">>]
+    }, nif),
+    ExpectedB = [rva, rvb, rvc, rvd, rvf, rvi, rvm, zba, zbb, zbs],
+    ?assertEqual(ExpectedB, maps:get(features, maps:get(isa, TopoHwcapB))),
+    ?assertEqual(ExpectedB, maps:get(features, maps:get(isa, TopoProcB))),
+    ?assertEqual(ExpectedB, maps:get(features, maps:get(isa, TopoHwprobeB))),
+
+    %% 4. All 9 newly added Linux hwprobe.h UAPI extensions decode via both /proc/cpuinfo and hwprobe.
+    NewNine = [supm, zclsd, ziccamoa, ziccif, zicclsm, ziccrse, zicfilp, zicfiss, zilsd],
+    ProcNewNine = <<"processor\t: 0\nisa\t\t: rv32imafdc_supm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>,
+    TopoNewProc = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv32, endian => little, ptr_bits => 32,
+        linux_cpus => Cpu0,
+        proc_cpuinfo => ProcNewNine
+    }, pure_erlang),
+    TopoNewHwprobe = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv32, endian => little, ptr_bits => 32,
+        linux_cpus => Cpu0,
+        riscv_hwprobe_features => [
+            <<"rvi">>, <<"rvm">>, <<"rva">>, <<"rvf">>, <<"rvd">>, <<"rvc">>,
+            <<"supm">>, <<"zilsd">>, <<"zclsd">>, <<"zicfilp">>, <<"zicfiss">>,
+            <<"zicclsm">>, <<"ziccamoa">>, <<"ziccif">>, <<"ziccrse">>
+        ]
+    }, nif),
+    ?assertEqual(maps:get(features, maps:get(isa, TopoNewProc)), maps:get(features, maps:get(isa, TopoNewHwprobe))),
+    lists:foreach(fun(F) -> ?assert(silico_cpu:has_feature(TopoNewProc, F)) end, NewNine).
+
+linux_riscv_marchid_hart_pairing_dt_hex_and_cache_edge_cases_test() ->
+    %% 1. Arch-aware commercial marchid & global open-source marchid (CVA6).
+    ?assertEqual(<<"SiFive 7-Series">>, silico_cpu_normalize:decode_riscv_marchid(riscv64, 16#489, 16#8000000000000007)),
+    ?assertEqual(<<"SiFive P550">>, silico_cpu_normalize:decode_riscv_marchid(riscv64, 16#489, 16#8000000000000008)),
+    ?assertEqual(undefined, silico_cpu_normalize:decode_riscv_marchid(riscv64, 16#489, 16#80000007)),
+    ?assertEqual(undefined, silico_cpu_normalize:decode_riscv_marchid(riscv64, 16#489, 16#80000008)),
+    ?assertEqual(<<"SiFive 7-Series">>, silico_cpu_normalize:decode_riscv_marchid(riscv32, 16#489, 16#80000007)),
+    ?assertEqual(<<"SiFive P550">>, silico_cpu_normalize:decode_riscv_marchid(riscv32, 16#489, 16#80000008)),
+    ?assertEqual(undefined, silico_cpu_normalize:decode_riscv_marchid(riscv32, 16#489, 16#8000000000000007)),
+    ?assertEqual(undefined, silico_cpu_normalize:decode_riscv_marchid(riscv32, 16#489, 16#8000000000000008)),
+    ?assertEqual(<<"CVA6">>, silico_cpu_normalize:decode_riscv_marchid(riscv64, 0, 16#3)),
+    ?assertEqual(<<"CVA6">>, silico_cpu_normalize:decode_riscv_marchid(riscv64, undefined, 16#3)),
+    ?assertEqual(<<"CVA6">>, silico_cpu_normalize:decode_riscv_marchid(riscv64, 16#602, 16#3)),
+    ?assertEqual(<<"CVA6">>, silico_cpu_normalize:decode_riscv_marchid(riscv32, 0, 16#3)),
+
+    %% RV32 auxv + 32-bit commercial marchid end-to-end normalization
+    Auxv32Bin = <<
+        42:32/unsigned-little, 16#4000:32/unsigned-little,
+        43:32/unsigned-little, 16#00040020:32/unsigned-little,
+        16:32/unsigned-little, 16#112d:32/unsigned-little,
+        6:32/unsigned-little, 4096:32/unsigned-little,
+        0:32/unsigned-little, 0:32/unsigned-little
+    >>,
+    Auxv32 = silico_cpu_linux_pure:parse_auxv(Auxv32Bin, 32, little),
+    RawRv32 = silico_cpu_linux_pure:apply_auxv(
+        #{
+            os => linux, arch => riscv32, endian => little, ptr_bits => 32,
+            linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+            proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv32imafdc\nmvendorid\t: 0x489\nmarchid\t\t: 0x80000007\n">>
+        },
+        riscv32,
+        Auxv32
+    ),
+    TopoRv32 = silico_cpu:normalize_raw(RawRv32, pure_erlang),
+    ?assertEqual(<<"SiFive">>, maps:get(vendor, maps:get(host, TopoRv32))),
+    ?assertEqual(<<"SiFive 7-Series">>, maps:get(brand, maps:get(host, TopoRv32))),
+    ?assertEqual(32, maps:get(cache_line_size, maps:get(memory, TopoRv32))),
+    [PlRv32] = maps:get(perf_levels, maps:get(topology, TopoRv32)),
+    ?assertEqual(16384, maps:get(l1d_bytes, PlRv32)),
+
+    %% 2. Never mix mvendorid from CPU 0 with marchid from CPU 1.
+    ProcMixedHarts = <<
+        "processor\t: 0\n"
+        "isa\t\t: rv64imafdc\n"
+        "mvendorid\t: 0x489\n\n"
+        "processor\t: 1\n"
+        "isa\t\t: rv64imafdc\n"
+        "marchid\t\t: 0x8000000000000008\n"
+    >>,
+    TopoMixedLinux = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true, caches => []},
+            #{id => 1, online => true, schedulable => true, caches => []}
+        ],
+        proc_cpuinfo => ProcMixedHarts
+    }, pure_erlang),
+    ?assertEqual(<<"SiFive">>, maps:get(vendor, maps:get(host, TopoMixedLinux))),
+    ?assertNot(maps:is_key(brand, maps:get(host, TopoMixedLinux))),
+
+    TopoMixedBeam = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        beam_cpus => [
+            #{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0},
+            #{id => 1, online => true, schedulable => true, package_id => 0, core_id => 1}
+        ],
+        proc_cpuinfo => ProcMixedHarts
+    }, pure_erlang),
+    ?assertNot(maps:is_key(brand, maps:get(host, TopoMixedBeam))),
+
+    %% Open-source CVA6 with mvendorid=0 resolves cleanly via single hart.
+    TopoCva6 = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdc\nmvendorid\t: 0x0\nmarchid\t\t: 0x3\n">>
+    }, pure_erlang),
+    ?assertEqual(<<"CVA6">>, maps:get(brand, maps:get(host, TopoCva6))),
+
+    %% 3. Byte-safe ASCII-only dt_model trimming + 255-byte parity cap (no badarg on invalid UTF-8).
+    NonUtf8Dt = <<" \tBoard ", 16#E9, " X\r\n", 0, "ignored">>,
+    ?assertEqual(<<"Board ", 16#E9, " X">>, silico_cpu_normalize:clean_dt_string(NonUtf8Dt)),
+    ?assertEqual(<<16#C2, 16#A0, "NBSP", 16#C2, 16#A0>>,
+                 silico_cpu_normalize:clean_dt_string(<<16#C2, 16#A0, "NBSP", 16#C2, 16#A0>>)),
+    LongDt = binary:copy(<<"A">>, 300),
+    ?assertEqual(255, byte_size(silico_cpu_normalize:clean_dt_string(LongDt))),
+    ?assertEqual(undefined, silico_cpu_normalize:clean_dt_string(<<" \t\r\n", 0, "after">>)),
+    TopoNonUtf8Dt = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+        dt_model => NonUtf8Dt
+    }, nif),
+    ?assertEqual(<<"Board ", 16#E9, " X">>, maps:get(brand, maps:get(host, TopoNonUtf8Dt))),
+
+    %% 4. Signed hex prefixes ("0x+489", "0x-1") must be rejected.
+    TopoBadHex = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdc\nmvendorid\t: 0x+489\nmarchid\t\t: 0x-1\n">>
+    }, pure_erlang),
+    ?assertNot(maps:is_key(vendor, maps:get(host, TopoBadHex))),
+    ?assertNot(maps:is_key(brand, maps:get(host, TopoBadHex))),
+
+    %% 5. Non-binary raw brand/vendor (e.g. []) cleanly fall back to /proc/cpuinfo.
+    TopoNonBinFallback = silico_cpu:normalize_raw(#{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        brand => [],
+        vendor => [],
+        proc_cpuinfo => <<"processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Example CPU\n">>
+    }, pure_erlang),
+    ?assertEqual(<<"Example CPU">>, maps:get(brand, maps:get(host, TopoNonBinFallback))),
+    ?assertEqual(<<"GenuineIntel">>, maps:get(vendor, maps:get(host, TopoNonBinFallback))),
+
+    %% 6. Cache-line precedence & per-level auxv cache fallback (0K / partial sysfs / offline CPU).
+    AppliedKeepLine = silico_cpu_linux_pure:apply_auxv(
+        #{cache_line_size => 128}, riscv64, #{l1d_cache_geometry => 64}
+    ),
+    ?assertEqual(128, maps:get(cache_line_size, AppliedKeepLine)),
+
+    TopoOffLine = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [
+            #{id => 0, online => false, schedulable => false,
+              caches => [#{level => 1, type => <<"Data">>, size_str => <<"64K">>, line_size_bytes => 128, shared_cpu_ids => [0]}]},
+            #{id => 1, online => true, schedulable => true,
+              caches => [#{level => 1, type => <<"Data">>, size_str => <<"32K">>, line_size_bytes => 64, shared_cpu_ids => [1]}]}
+        ]
+    }, pure_erlang),
+    ?assertEqual(64, maps:get(cache_line_size, maps:get(memory, TopoOffLine))),
+
+    %% Zero sysfs cache ("0K") falls back per-level to auxv while positive sysfs L1I is kept.
+    TopoZeroCache = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        l1i_bytes => 16384, l1d_bytes => 32768, l2_bytes => 2097152,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true,
+              caches => [
+                  #{level => 1, type => <<"Instruction">>, size_str => <<"64K">>, line_size_bytes => 64, shared_cpu_ids => [0]},
+                  #{level => 1, type => <<"Data">>, size_str => <<"0K">>, line_size_bytes => 64, shared_cpu_ids => [0]}
+              ]}
+        ]
+    }, pure_erlang),
+    [PlZero] = maps:get(perf_levels, maps:get(topology, TopoZeroCache)),
+    ?assertEqual(65536, maps:get(l1i_bytes, PlZero)),
+    ?assertEqual(32768, maps:get(l1d_bytes, PlZero)),
+    ?assertEqual(2097152, maps:get(l2_bytes, PlZero)),
+
+    %% Partial tier caches: CPU 0 lacks L1D, CPU 1 has 64K L1D + shared L2 size; sysfs beats auxv.
+    TopoPartialTier = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        l1d_bytes => 32768, l2_bytes => 1048576,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true,
+              caches => [
+                  #{level => 2, type => <<"Unified">>, shared_cpu_ids => [0, 1]}
+              ]},
+            #{id => 1, online => true, schedulable => true,
+              caches => [
+                  #{level => 1, type => <<"Data">>, size_str => <<"64K">>, line_size_bytes => 64, shared_cpu_ids => [1]},
+                  #{level => 2, type => <<"Unified">>, size_str => <<"2048K">>, line_size_bytes => 64, shared_cpu_ids => [0, 1]}
+              ]}
+        ]
+    }, pure_erlang),
+    [PlPartial] = maps:get(perf_levels, maps:get(topology, TopoPartialTier)),
+    ?assertEqual(65536, maps:get(l1d_bytes, PlPartial)),
+    ?assertEqual(2097152, maps:get(l2_bytes, PlPartial)).
 
 wasm_virtual_cpu_fallback_test() ->
     ?assertEqual({wasm32, true}, silico_cpu_beam:detect_arch("wasm32-unknown-wasi")),

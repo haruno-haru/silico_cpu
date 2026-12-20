@@ -1436,6 +1436,7 @@ struct silico_riscv_hwprobe {
 #define SILICO_HWPROBE_EXT_ZCF               (1ULL << 46)
 #define SILICO_HWPROBE_EXT_ZCMOP             (1ULL << 47)
 #define SILICO_HWPROBE_EXT_ZAWRS             (1ULL << 48)
+#define SILICO_HWPROBE_EXT_SUPM              (1ULL << 49)
 #define SILICO_HWPROBE_EXT_ZICNTR            (1ULL << 50)
 #define SILICO_HWPROBE_EXT_ZIHPM             (1ULL << 51)
 #define SILICO_HWPROBE_EXT_ZFBFMIN           (1ULL << 52)
@@ -1447,7 +1448,15 @@ struct silico_riscv_hwprobe {
 #define SILICO_HWPROBE_EXT_ZABHA             (1ULL << 58)
 #define SILICO_HWPROBE_EXT_ZALASR            (1ULL << 59)
 #define SILICO_HWPROBE_EXT_ZICBOP            (1ULL << 60)
+#define SILICO_HWPROBE_EXT_ZILSD             (1ULL << 61)
+#define SILICO_HWPROBE_EXT_ZCLSD             (1ULL << 62)
+#define SILICO_HWPROBE_EXT_ZICFILP           (1ULL << 63)
 
+#define SILICO_HWPROBE_EXT1_ZICFISS          (1ULL << 0)
+#define SILICO_HWPROBE_EXT1_ZICCLSM          (1ULL << 1)
+#define SILICO_HWPROBE_EXT1_ZICCAMOA         (1ULL << 2)
+#define SILICO_HWPROBE_EXT1_ZICCIF           (1ULL << 3)
+#define SILICO_HWPROBE_EXT1_ZICCRSE          (1ULL << 4)
 #define SILICO_HWPROBE_EXT1_ZA64RS           (1ULL << 5)
 #define SILICO_HWPROBE_EXT1_B                (1ULL << 6)
 #define SILICO_HWPROBE_EXT1_ZIC64B           (1ULL << 7)
@@ -1467,7 +1476,7 @@ static void probe_linux_riscv_hwprobe(ErlNifEnv *env, ERL_NIF_TERM *root) {
         (size_t)(sizeof(pairs) / sizeof(pairs[0])),
         (size_t)0,
         (void *)NULL,
-        (unsigned int)0
+        (unsigned long)0
     );
     if (rc != 0) {
         return;
@@ -1490,15 +1499,18 @@ static void probe_linux_riscv_hwprobe(ErlNifEnv *env, ERL_NIF_TERM *root) {
     ERL_NIF_TERM feats = enif_make_list(env, 0);
     int has_any = 0;
 
-    if (pairs[3].key == SILICO_HWPROBE_KEY_BASE_BEHAVIOR &&
-        (pairs[3].value & SILICO_HWPROBE_BASE_BEHAVIOR_IMA) != 0) {
+    int has_ima_base =
+        (pairs[3].key == SILICO_HWPROBE_KEY_BASE_BEHAVIOR &&
+         (pairs[3].value & SILICO_HWPROBE_BASE_BEHAVIOR_IMA) != 0);
+
+    if (has_ima_base) {
         feats = enif_make_list_cell(env, make_bin(env, "rvi"), feats);
         feats = enif_make_list_cell(env, make_bin(env, "rvm"), feats);
         feats = enif_make_list_cell(env, make_bin(env, "rva"), feats);
         has_any = 1;
     }
 
-    if (pairs[4].key == SILICO_HWPROBE_KEY_IMA_EXT_0) {
+    if (has_ima_base && pairs[4].key == SILICO_HWPROBE_KEY_IMA_EXT_0) {
         uint64_t ext0 = pairs[4].value;
         if (ext0 & SILICO_HWPROBE_IMA_FD) {
             feats = enif_make_list_cell(env, make_bin(env, "rvf"), feats);
@@ -1557,6 +1569,7 @@ static void probe_linux_riscv_hwprobe(ErlNifEnv *env, ERL_NIF_TERM *root) {
             {SILICO_HWPROBE_EXT_ZCF,         "zcf"},
             {SILICO_HWPROBE_EXT_ZCMOP,       "zcmop"},
             {SILICO_HWPROBE_EXT_ZAWRS,       "zawrs"},
+            {SILICO_HWPROBE_EXT_SUPM,        "supm"},
             {SILICO_HWPROBE_EXT_ZICNTR,      "zicntr"},
             {SILICO_HWPROBE_EXT_ZIHPM,       "zihpm"},
             {SILICO_HWPROBE_EXT_ZFBFMIN,     "zfbfmin"},
@@ -1567,7 +1580,10 @@ static void probe_linux_riscv_hwprobe(ErlNifEnv *env, ERL_NIF_TERM *root) {
             {SILICO_HWPROBE_EXT_ZALRSC,      "zalrsc"},
             {SILICO_HWPROBE_EXT_ZABHA,       "zabha"},
             {SILICO_HWPROBE_EXT_ZALASR,      "zalasr"},
-            {SILICO_HWPROBE_EXT_ZICBOP,      "zicbop"}
+            {SILICO_HWPROBE_EXT_ZICBOP,      "zicbop"},
+            {SILICO_HWPROBE_EXT_ZILSD,       "zilsd"},
+            {SILICO_HWPROBE_EXT_ZCLSD,       "zclsd"},
+            {SILICO_HWPROBE_EXT_ZICFILP,     "zicfilp"}
         };
         for (size_t i = 0; i < sizeof(ext0_table) / sizeof(ext0_table[0]); i++) {
             if (ext0 & ext0_table[i].mask) {
@@ -1577,15 +1593,20 @@ static void probe_linux_riscv_hwprobe(ErlNifEnv *env, ERL_NIF_TERM *root) {
         }
     }
 
-    if (pairs[5].key == SILICO_HWPROBE_KEY_IMA_EXT_1) {
+    if (has_ima_base && pairs[5].key == SILICO_HWPROBE_KEY_IMA_EXT_1) {
         uint64_t ext1 = pairs[5].value;
         static const struct {
             uint64_t mask;
             const char *feat;
         } ext1_table[] = {
-            {SILICO_HWPROBE_EXT1_ZA64RS, "za64rs"},
-            {SILICO_HWPROBE_EXT1_B,      "rvb"},
-            {SILICO_HWPROBE_EXT1_ZIC64B, "zic64b"}
+            {SILICO_HWPROBE_EXT1_ZICFISS,  "zicfiss"},
+            {SILICO_HWPROBE_EXT1_ZICCLSM,  "zicclsm"},
+            {SILICO_HWPROBE_EXT1_ZICCAMOA, "ziccamoa"},
+            {SILICO_HWPROBE_EXT1_ZICCIF,   "ziccif"},
+            {SILICO_HWPROBE_EXT1_ZICCRSE,  "ziccrse"},
+            {SILICO_HWPROBE_EXT1_ZA64RS,   "za64rs"},
+            {SILICO_HWPROBE_EXT1_B,        "rvb"},
+            {SILICO_HWPROBE_EXT1_ZIC64B,   "zic64b"}
         };
         for (size_t i = 0; i < sizeof(ext1_table) / sizeof(ext1_table[0]); i++) {
             if (ext1 & ext1_table[i].mask) {
@@ -1626,15 +1647,18 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     long ps = sysconf(_SC_PAGESIZE);
     if (ps > 0) map_put(env, &root, "page_size", enif_make_uint64(env, (uint64_t)ps));
 
+#if defined(__riscv)
     int have_cache_line_size = 0;
+#endif
 #if defined(_SC_LEVEL1_DCACHE_LINESIZE)
     long cls = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
     if (cls > 0) {
         map_put(env, &root, "cache_line_size", enif_make_uint64(env, (uint64_t)cls));
+#if defined(__riscv)
         have_cache_line_size = 1;
+#endif
     }
 #endif
-    (void)have_cache_line_size;
 
     size_t cpu_cnt = 0;
     uint32_t max_cpu_id = 0;

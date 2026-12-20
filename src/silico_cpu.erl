@@ -25,7 +25,7 @@
     normalize_raw/2
 ]).
 
--define(SNAPSHOT_VSN, 1).
+-define(SNAPSHOT_VSN, 2).
 
 -type method_opt() :: auto | nif | pure_erlang | beam.
 -type opts() :: #{method => method_opt(), force_refresh => boolean()}.

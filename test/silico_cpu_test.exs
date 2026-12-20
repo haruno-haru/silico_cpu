@@ -178,7 +178,11 @@ defmodule Silico.CPUTest do
     if CPU.nif_loaded?() do
       assert {:ok, nif_topo} = CPU.topology(method: :nif)
       assert {:ok, pure_topo} = CPU.topology(method: :pure_erlang)
+      assert pure_topo.probe.method == :pure_erlang
       assert nif_topo.isa.features == pure_topo.isa.features
+      assert nif_topo.isa.profile == pure_topo.isa.profile
+      assert nif_topo.logical_cpus == pure_topo.logical_cpus
+      assert nif_topo.physical_cores == pure_topo.physical_cores
     end
   end
 

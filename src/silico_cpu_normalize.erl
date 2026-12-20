@@ -8,6 +8,9 @@
     decode_midr/1,
     decode_riscv_mvendorid/1,
     decode_riscv_microarch/3,
+    decode_riscv_microarch/4,
+    decode_riscv_marchid/3,
+    clean_dt_string/1,
     parse_size_bytes/1
 ]).
 
@@ -39,17 +42,17 @@ normalize(Raw, Method) when is_map(Raw) ->
 %% ---------------- Host & Memory ----------------
 
 build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
-    Brand0 = empty_to_undef(first_bin(maps:get(brand, Raw, undefined), maps:get(brand, ProcInfo, undefined))),
+    Brand0 = first_bin(maps:get(brand, Raw, undefined), maps:get(brand, ProcInfo, undefined)),
     Brand =
         case {Brand0, Arch} of
             {B, _} when is_binary(B), byte_size(B) > 0 ->
                 B;
             {_, R} when R =:= riscv64; R =:= riscv32 ->
-                infer_riscv_brand(Raw, ProcInfo, Topo);
+                infer_riscv_brand(Raw, ProcInfo, Topo, Arch);
             _ ->
                 undefined
         end,
-    Vendor0 = empty_to_undef(first_bin(maps:get(vendor, Raw, undefined), maps:get(vendor, ProcInfo, undefined))),
+    Vendor0 = first_bin(maps:get(vendor, Raw, undefined), maps:get(vendor, ProcInfo, undefined)),
     Vendor =
         case {Vendor0, Arch} of
             {V, _} when is_binary(V), byte_size(V) > 0 ->
@@ -72,19 +75,58 @@ build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
         _ -> Base
     end.
 
-infer_riscv_vendor(Raw, ProcInfo) ->
-    MvendorId = first_defined([
-        maps:get(mvendorid, ProcInfo, undefined),
-        opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined))
-    ]),
-    case decode_riscv_mvendorid(MvendorId) of
-        undefined ->
-            decode_riscv_vendor_from_uarch(maps:get(uarch, ProcInfo, undefined));
-        V ->
-            V
+online_proc_riscv_harts(Raw, ProcInfo) ->
+    Harts = maps:get(riscv_harts, ProcInfo, []),
+    case maps:get(linux_cpus, Raw, []) of
+        [] ->
+            [H || {_ProcId, H} <- Harts];
+        LinuxCpus ->
+            OnlineSet = sets:from_list([
+                maps:get(id, C)
+                || C <- LinuxCpus,
+                   maps:get(online, C, true)
+            ]),
+            [
+                H
+                || {ProcId, H} <- Harts,
+                   ProcId =:= undefined orelse sets:is_element(ProcId, OnlineSet)
+            ]
     end.
 
-infer_riscv_brand(Raw, ProcInfo, Topo) ->
+has_online_or_flat_cpu(Raw) ->
+    case maps:get(linux_cpus, Raw, []) of
+        [] -> true;
+        LinuxCpus -> lists:any(fun(C) -> maps:get(online, C, true) end, LinuxCpus)
+    end.
+
+infer_riscv_vendor(Raw, ProcInfo) ->
+    OnlineHarts = online_proc_riscv_harts(Raw, ProcInfo),
+    FromMvid = first_defined([
+        decode_riscv_mvendorid(maps:get(mvendorid, H, undefined))
+        || H <- OnlineHarts
+    ]),
+    case FromMvid of
+        V when is_binary(V), byte_size(V) > 0 ->
+            V;
+        _ ->
+            FromUarch = first_defined([
+                decode_riscv_vendor_from_uarch(maps:get(uarch, H, undefined))
+                || H <- OnlineHarts
+            ]),
+            case FromUarch of
+                V2 when is_binary(V2), byte_size(V2) > 0 ->
+                    V2;
+                _ ->
+                    case map_size(maps:get(per_cpu, ProcInfo, #{})) =:= 0 andalso has_online_or_flat_cpu(Raw) of
+                        true ->
+                            decode_riscv_mvendorid(opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined)));
+                        false ->
+                            undefined
+                    end
+            end
+    end.
+
+infer_riscv_brand(Raw, ProcInfo, Topo, Arch) ->
     case clean_dt_string(maps:get(dt_model, Raw, undefined)) of
         DtModel when is_binary(DtModel), byte_size(DtModel) > 0 ->
             DtModel;
@@ -97,31 +139,74 @@ infer_riscv_brand(Raw, ProcInfo, Topo) ->
                 M when is_binary(M), byte_size(M) > 0 ->
                     M;
                 _ ->
-                    Mvid = first_defined([
-                        maps:get(mvendorid, ProcInfo, undefined),
-                        opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined))
+                    OnlineHarts = online_proc_riscv_harts(Raw, ProcInfo),
+                    FromHart = first_defined([
+                        decode_riscv_microarch(
+                            Arch,
+                            maps:get(uarch, H, undefined),
+                            maps:get(mvendorid, H, undefined),
+                            maps:get(marchid, H, undefined)
+                        )
+                        || H <- OnlineHarts
                     ]),
-                    March = first_defined([
-                        maps:get(marchid, ProcInfo, undefined),
-                        opt_pos_int(maps:get(riscv_marchid, Raw, undefined))
-                    ]),
-                    decode_riscv_microarch(maps:get(uarch, ProcInfo, undefined), Mvid, March)
+                    case FromHart of
+                        M2 when is_binary(M2), byte_size(M2) > 0 ->
+                            M2;
+                        _ ->
+                            case map_size(maps:get(per_cpu, ProcInfo, #{})) =:= 0 andalso has_online_or_flat_cpu(Raw) of
+                                true ->
+                                    decode_riscv_microarch(
+                                        Arch,
+                                        undefined,
+                                        opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined)),
+                                        opt_pos_int(maps:get(riscv_marchid, Raw, undefined))
+                                    );
+                                false ->
+                                    undefined
+                            end
+                    end
             end
     end.
 
+%% Pure byte-level DT string sanitizer matching C read_file_dt_str(..., 256):
+%% cap to 255 bytes, stop at the first NUL byte, and trim ASCII whitespace only.
+-spec clean_dt_string(term()) -> binary() | undefined.
 clean_dt_string(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
-    Head =
-        case binary:split(Bin, <<0>>) of
-            [H | _] -> H;
-            _ -> Bin
+    Capped =
+        case byte_size(Bin) > 255 of
+            true -> binary:part(Bin, 0, 255);
+            false -> Bin
         end,
-    case string:trim(Head) of
+    Head =
+        case binary:split(Capped, <<0>>) of
+            [H | _] -> H;
+            _ -> Capped
+        end,
+    case trim_ascii_ws(Head) of
         <<>> -> undefined;
-        Trimmed when is_binary(Trimmed), byte_size(Trimmed) > 0 -> Trimmed;
-        _ -> undefined
+        Trimmed -> Trimmed
     end;
 clean_dt_string(_) ->
     undefined.
+
+trim_ascii_ws(Bin) ->
+    trim_ascii_ws_right(trim_ascii_ws_left(Bin)).
+
+trim_ascii_ws_left(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n ->
+    trim_ascii_ws_left(Rest);
+trim_ascii_ws_left(Bin) ->
+    Bin.
+
+trim_ascii_ws_right(<<>>) ->
+    <<>>;
+trim_ascii_ws_right(Bin) ->
+    Size = byte_size(Bin),
+    case binary:at(Bin, Size - 1) of
+        C when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n ->
+            trim_ascii_ws_right(binary:part(Bin, 0, Size - 1));
+        _ ->
+            Bin
+    end.
 
 build_memory(Raw, Arch) ->
     PageSize = maps:get(page_size, Raw, undefined),
@@ -147,13 +232,22 @@ build_memory(Raw, Arch) ->
         memory_model => MemModel
     }.
 
-infer_cache_line_from_linux_cpus([]) ->
+infer_cache_line_from_linux_cpus(Cpus) ->
+    Sorted = lists:sort(fun(A, B) -> maps:get(id, A, 0) =< maps:get(id, B, 0) end, Cpus),
+    Candidates =
+        case [C || C <- Sorted, maps:get(online, C, true)] of
+            [] -> Sorted;
+            Online -> Online
+        end,
+    find_first_cache_line(Candidates).
+
+find_first_cache_line([]) ->
     undefined;
-infer_cache_line_from_linux_cpus([Cpu | Rest]) ->
+find_first_cache_line([Cpu | Rest]) ->
     Caches = maps:get(caches, Cpu, []),
     case [L || #{line_size_bytes := L} <- Caches, is_integer(L), L > 0] of
         [First | _] -> First;
-        [] -> infer_cache_line_from_linux_cpus(Rest)
+        [] -> find_first_cache_line(Rest)
     end.
 
 %% ---------------- ISA Normalization ----------------
@@ -221,14 +315,13 @@ extract_isa_features(Raw, ProcInfo, x86_64) ->
     {All, VExt};
 extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv32 ->
     IsaStrs = select_online_riscv_isas(Raw, ProcInfo),
-    {Std, Vend} =
+    {Std0, Vend} =
         case IsaStrs of
             [] ->
-                HwprobeFeats = [
-                    F
-                    || F <- [normalize_riscv_feat(X) || X <- maps:get(riscv_hwprobe_features, Raw, [])],
-                       F =/= undefined
-                ],
+                HwprobeFeats = lists:flatmap(
+                    fun(X) -> expand_riscv_feat(normalize_riscv_feat(X)) end,
+                    maps:get(riscv_hwprobe_features, Raw, [])
+                ),
                 HwcapFeats = decode_linux_riscv_hwcap(maps:get(linux_hwcap, Raw, 0)),
                 {lists:usort(HwprobeFeats ++ HwcapFeats), []};
             _ ->
@@ -237,8 +330,9 @@ extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv3
                 VendLists = [V || {_, V} <- Parsed],
                 {intersect_lists(StdLists), intersect_lists(VendLists)}
         end,
+    Std = gate_riscv_vector_by_hwcap(lists:usort(Std0), maps:get(linux_hwcap, Raw, undefined)),
     VExt = lists:usort(Vend ++ maps:get(vendor_extensions, Raw, [])),
-    {lists:usort(Std), VExt};
+    {Std, VExt};
 extract_isa_features(Raw, _ProcInfo, _Other) ->
     {[], lists:usort(maps:get(vendor_extensions, Raw, []))}.
 
@@ -572,39 +666,87 @@ normalize_x86_feat(Bin) when is_binary(Bin) ->
 normalize_x86_feat(_) -> undefined.
 
 select_online_riscv_isas(Raw, ProcInfo) ->
-    PerCpu = maps:get(per_cpu, ProcInfo, #{}),
-    OnlineIds = [
-        maps:get(id, C)
-        || C <- maps:get(linux_cpus, Raw, []),
-           maps:get(online, C, true)
-    ],
-    OnlinePerCpuIsas = [
-        Isa
-        || Id <- OnlineIds,
-           PInfo <- [maps:get(Id, PerCpu, #{})],
-           Isa <- [maps:get(riscv_isa, PInfo, undefined)],
-           is_binary(Isa), byte_size(Isa) > 0
-    ],
-    case OnlinePerCpuIsas of
-        [_ | _] -> OnlinePerCpuIsas;
-        [] -> maps:get(riscv_isas, ProcInfo, [])
+    case maps:get(linux_cpus, Raw, []) of
+        [] ->
+            maps:get(riscv_isas, ProcInfo, []);
+        LinuxCpus ->
+            PerCpu = maps:get(per_cpu, ProcInfo, #{}),
+            OnlineIds = lists:usort([
+                maps:get(id, C)
+                || C <- LinuxCpus,
+                   maps:get(online, C, true)
+            ]),
+            case OnlineIds of
+                [] ->
+                    [];
+                _ ->
+                    OnlinePerCpuIsas = [
+                        Isa
+                        || Id <- OnlineIds,
+                           PInfo <- [maps:get(Id, PerCpu, #{})],
+                           Isa <- [maps:get(riscv_isa, PInfo, undefined)],
+                           is_binary(Isa), byte_size(Isa) > 0
+                    ],
+                    %% Only trust per-CPU /proc/cpuinfo ISAs when every online CPU is covered;
+                    %% otherwise fall back cleanly to hwprobe/AT_HWCAP so missing online CPUs
+                    %% are never silently dropped and offline CPU blocks never leak in.
+                    case length(OnlinePerCpuIsas) =:= length(OnlineIds) of
+                        true -> OnlinePerCpuIsas;
+                        false -> []
+                    end
+            end
     end.
+
+gate_riscv_vector_by_hwcap(Feats, Hwcap) when is_integer(Hwcap), Hwcap > 0 ->
+    %% Linux clears COMPAT_HWCAP_ISA_V (bit 21) in AT_HWCAP whenever vector execution
+    %% is disabled for the current process (e.g. riscv_v_default_allow=0 or
+    %% PR_RISCV_V_VSTATE_CTRL_OFF). Strip v1_0 and vector-dependent zv* features so
+    %% callers never execute RVV instructions and trap with SIGILL.
+    case (Hwcap band (1 bsl 21)) =:= 0 andalso lists:member(v1_0, Feats) of
+        true ->
+            [F || F <- Feats, not is_riscv_vector_feat(F)];
+        false ->
+            Feats
+    end;
+gate_riscv_vector_by_hwcap(Feats, _Hwcap) ->
+    Feats.
+
+is_riscv_vector_feat(v1_0) ->
+    true;
+is_riscv_vector_feat(F) when is_atom(F) ->
+    case atom_to_binary(F, utf8) of
+        <<"zv", _/binary>> -> true;
+        _ -> false
+    end;
+is_riscv_vector_feat(_) ->
+    false.
+
+expand_riscv_feat(rvb) -> [rvb, zba, zbb, zbs];
+expand_riscv_feat(undefined) -> [];
+expand_riscv_feat(F) -> [F].
 
 decode_linux_riscv_hwcap(Hw) when is_integer(Hw), Hw > 0 ->
     %% Verified against Linux kernel UAPI arch/riscv/include/uapi/asm/hwcap.h
-    %% where each single-letter extension sits at bit (letter - 'a').
+    %% where each COMPAT_HWCAP_ISA_* bit sits at (letter - 'A').
     Bits = [
-        {0, rva},
-        {1, rvb},
-        {2, rvc},
-        {3, rvd},
-        {5, rvf},
-        {7, rvh},
-        {8, rvi},
-        {12, rvm},
-        {21, v1_0}
+        {0, [rva]},
+        {1, [rvb, zba, zbb, zbs]},
+        {2, [rvc]},
+        {3, [rvd]},
+        {5, [rvf]},
+        {8, [rvi]},
+        {12, [rvm]},
+        {21, [v1_0]}
     ],
-    [Name || {Bit, Name} <- Bits, (Hw band (1 bsl Bit)) =/= 0];
+    lists:flatmap(
+        fun({Bit, Feats}) ->
+            case (Hw band (1 bsl Bit)) =/= 0 of
+                true -> Feats;
+                false -> []
+            end
+        end,
+        Bits
+    );
 decode_linux_riscv_hwcap(_) ->
     [].
 
@@ -626,6 +768,7 @@ normalize_riscv_feat(Bin) when is_binary(Bin) ->
 normalize_riscv_feat(_) ->
     undefined.
 
+normalize_riscv_multi_ext("supm") -> supm;
 normalize_riscv_multi_ext("za64rs") -> za64rs;
 normalize_riscv_multi_ext("zaamo") -> zaamo;
 normalize_riscv_multi_ext("zabha") -> zabha;
@@ -644,6 +787,7 @@ normalize_riscv_multi_ext("zca") -> zca;
 normalize_riscv_multi_ext("zcb") -> zcb;
 normalize_riscv_multi_ext("zcd") -> zcd;
 normalize_riscv_multi_ext("zcf") -> zcf;
+normalize_riscv_multi_ext("zclsd") -> zclsd;
 normalize_riscv_multi_ext("zcmop") -> zcmop;
 normalize_riscv_multi_ext("zfa") -> zfa;
 normalize_riscv_multi_ext("zfbfmin") -> zfbfmin;
@@ -653,6 +797,12 @@ normalize_riscv_multi_ext("zic64b") -> zic64b;
 normalize_riscv_multi_ext("zicbom") -> zicbom;
 normalize_riscv_multi_ext("zicbop") -> zicbop;
 normalize_riscv_multi_ext("zicboz") -> zicboz;
+normalize_riscv_multi_ext("ziccamoa") -> ziccamoa;
+normalize_riscv_multi_ext("ziccif") -> ziccif;
+normalize_riscv_multi_ext("zicclsm") -> zicclsm;
+normalize_riscv_multi_ext("ziccrse") -> ziccrse;
+normalize_riscv_multi_ext("zicfilp") -> zicfilp;
+normalize_riscv_multi_ext("zicfiss") -> zicfiss;
 normalize_riscv_multi_ext("zicntr") -> zicntr;
 normalize_riscv_multi_ext("zicond") -> zicond;
 normalize_riscv_multi_ext("zicsr") -> zicsr;
@@ -660,6 +810,7 @@ normalize_riscv_multi_ext("zifencei") -> zifencei;
 normalize_riscv_multi_ext("zihintntl") -> zihintntl;
 normalize_riscv_multi_ext("zihintpause") -> zihintpause;
 normalize_riscv_multi_ext("zihpm") -> zihpm;
+normalize_riscv_multi_ext("zilsd") -> zilsd;
 normalize_riscv_multi_ext("zimop") -> zimop;
 normalize_riscv_multi_ext("zk") -> zk;
 normalize_riscv_multi_ext("zkn") -> zkn;
@@ -715,19 +866,19 @@ parse_riscv_isa(Bin) ->
             [First | More] -> {First, More};
             [] -> {"", []}
         end,
-    BaseStd = lists:filtermap(
+    BaseStd = lists:flatmap(
         fun(C) ->
             case C of
-                $i -> {true, rvi};
-                $m -> {true, rvm};
-                $a -> {true, rva};
-                $f -> {true, rvf};
-                $d -> {true, rvd};
-                $c -> {true, rvc};
-                $v -> {true, v1_0};
-                $b -> {true, rvb};
-                $h -> {true, rvh};
-                _ -> false
+                $i -> [rvi];
+                $m -> [rvm];
+                $a -> [rva];
+                $f -> [rvf];
+                $d -> [rvd];
+                $c -> [rvc];
+                $v -> [v1_0];
+                $b -> [rvb, zba, zbb, zbs];
+                $h -> [rvh];
+                _ -> []
             end
         end,
         BaseChars
@@ -1293,18 +1444,28 @@ build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
     NumaNodes = maps:get(numa_nodes, Raw, []),
     CpuToNuma = build_cpu_to_numa(NumaNodes),
 
-    %% Enrich each CPU with microarch & core_type hint
+    %% Enrich each CPU with microarch & core_type hint.
+    %% Only apply online-hart hwprobe IDs when /proc/cpuinfo has no per-CPU records
+    %% and the CPU itself is online, so offline CPUs never inherit online harts' microarch
+    %% and NIF/pure_erlang keep parity whenever /proc/cpuinfo is readable.
     RiscvIdFallback = {
         opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined)),
         opt_pos_int(maps:get(riscv_marchid, Raw, undefined))
     },
+    UseRiscvFallback = map_size(ProcPerCpu) =:= 0,
     Enriched = lists:map(
         fun(C) ->
             Id = maps:get(id, C),
+            IsOnline = maps:get(online, C, true),
             PInfo = maps:get(Id, ProcPerCpu, #{}),
             Midr = maps:get(midr, C, maps:get(midr, PInfo, undefined)),
+            CpuRiscvFb =
+                case UseRiscvFallback andalso IsOnline of
+                    true -> RiscvIdFallback;
+                    false -> {undefined, undefined}
+                end,
             {Microarch, CoreHint} = infer_linux_microarch(
-                Arch, Id, Midr, PInfo, RiscvIdFallback, IntelCoreSet, IntelAtomSet, IntelLowPowerSet
+                Arch, Id, Midr, PInfo, CpuRiscvFb, IntelCoreSet, IntelAtomSet, IntelLowPowerSet
             ),
             C1 = C#{
                 microarch => Microarch,
@@ -1417,9 +1578,12 @@ infer_linux_microarch(x86_64, Id, _Midr, _PInfo, _RiscvFb, CoreSet, AtomSet, LpS
 infer_linux_microarch(Arch, _Id, _Midr, PInfo, {FbMvid, FbMarch}, _CoreSet, _AtomSet, _LpSet)
   when Arch =:= riscv64; Arch =:= riscv32 ->
     Uarch = maps:get(uarch, PInfo, undefined),
-    Mvid = first_defined([maps:get(mvendorid, PInfo, undefined), FbMvid]),
-    March = first_defined([maps:get(marchid, PInfo, undefined), FbMarch]),
-    {decode_riscv_microarch(Uarch, Mvid, March), unknown};
+    {Mvid, March} =
+        case {maps:get(mvendorid, PInfo, undefined), maps:get(marchid, PInfo, undefined)} of
+            {undefined, undefined} -> {FbMvid, FbMarch};
+            Pair -> Pair
+        end,
+    {decode_riscv_microarch(Arch, Uarch, Mvid, March), unknown};
 infer_linux_microarch(_, _, _, _, _, _, _, _) ->
     {undefined, unknown}.
 
@@ -1450,8 +1614,8 @@ deduplicate_linux_caches(Cpus) ->
                             [] -> [Id];
                             List -> lists:usort(List)
                         end,
-                    Size = parse_size_bytes(maps:get(size_str, CI, undefined)),
-                    Line = maps:get(line_size_bytes, CI, undefined),
+                    Size = opt_pos_int(parse_size_bytes(maps:get(size_str, CI, undefined))),
+                    Line = opt_pos_int(maps:get(line_size_bytes, CI, undefined)),
                     {{Lvl, Type, Shared}, #{
                         level => Lvl,
                         type => Type,
@@ -1467,9 +1631,21 @@ deduplicate_linux_caches(Cpus) ->
     ),
     UniqueMap = lists:foldl(
         fun({Key, Val}, Acc) ->
-            case maps:is_key(Key, Acc) of
-                true -> Acc;
-                false -> Acc#{Key => Val}
+            case maps:find(Key, Acc) of
+                {ok, Prev} ->
+                    Merged = Prev#{
+                        size_bytes => first_defined([
+                            opt_pos_int(maps:get(size_bytes, Prev, undefined)),
+                            opt_pos_int(maps:get(size_bytes, Val, undefined))
+                        ]),
+                        line_size_bytes => first_defined([
+                            opt_pos_int(maps:get(line_size_bytes, Prev, undefined)),
+                            opt_pos_int(maps:get(line_size_bytes, Val, undefined))
+                        ])
+                    },
+                    Acc#{Key => Merged};
+                error ->
+                    Acc#{Key => Val}
             end
         end,
         #{},
@@ -1592,12 +1768,12 @@ build_linux_perf_levels(Raw, Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
                 case NumTiers of
                     1 ->
                         {
-                            first_defined([L1I0, opt_pos_int(maps:get(l1i_bytes, Raw, undefined))]),
-                            first_defined([L1D0, opt_pos_int(maps:get(l1d_bytes, Raw, undefined))]),
-                            first_defined([L20, opt_pos_int(maps:get(l2_bytes, Raw, undefined))])
+                            first_defined([opt_pos_int(L1I0), opt_pos_int(maps:get(l1i_bytes, Raw, undefined))]),
+                            first_defined([opt_pos_int(L1D0), opt_pos_int(maps:get(l1d_bytes, Raw, undefined))]),
+                            first_defined([opt_pos_int(L20), opt_pos_int(maps:get(l2_bytes, Raw, undefined))])
                         };
                     _ ->
-                        {L1I0, L1D0, L20}
+                        {opt_pos_int(L1I0), opt_pos_int(L1D0), opt_pos_int(L20)}
                 end,
             Pl = #{
                 rank => Rank,
@@ -1639,21 +1815,36 @@ classify_linux_role(_, _, _, _) -> performance.
 
 extract_tier_caches([], _Caches) ->
     {undefined, undefined, undefined, undefined};
-extract_tier_caches([SampleCpu | _], Caches) ->
-    ForCpu = [C || C <- Caches, lists:member(SampleCpu, maps:get(shared_cpu_ids, C, []))],
-    L1I = first_defined([maps:get(size_bytes, C, undefined) || C <- ForCpu, maps:get(level, C) =:= 1, maps:get(type, C) =:= instruction]),
-    L1D = first_defined([maps:get(size_bytes, C, undefined) || C <- ForCpu, maps:get(level, C) =:= 1, maps:get(type, C) =:= data]),
-    L2Entries = [C || C <- ForCpu, maps:get(level, C) =:= 2],
+extract_tier_caches(CpuIds, Caches) ->
+    CpuSet = sets:from_list(CpuIds),
+    ForTier = [
+        C || C <- Caches,
+             lists:any(fun(Id) -> sets:is_element(Id, CpuSet) end, maps:get(shared_cpu_ids, C, []))
+    ],
+    L1I = first_defined([
+        opt_pos_int(maps:get(size_bytes, C, undefined))
+        || C <- ForTier, maps:get(level, C) =:= 1, maps:get(type, C) =:= instruction
+    ]),
+    L1D = first_defined([
+        opt_pos_int(maps:get(size_bytes, C, undefined))
+        || C <- ForTier, maps:get(level, C) =:= 1, maps:get(type, C) =:= data
+    ]),
+    L2Entries = [C || C <- ForTier, maps:get(level, C) =:= 2],
     {L2Size, CpusPerL2} =
-        case L2Entries of
-            [L2C | _] -> {maps:get(size_bytes, L2C, undefined), length(maps:get(shared_cpu_ids, L2C, []))};
-            [] -> {undefined, undefined}
+        case [C || C <- L2Entries, opt_pos_int(maps:get(size_bytes, C, undefined)) =/= undefined] of
+            [L2C | _] ->
+                {opt_pos_int(maps:get(size_bytes, L2C, undefined)), length(maps:get(shared_cpu_ids, L2C, []))};
+            [] ->
+                case L2Entries of
+                    [L2C | _] -> {undefined, length(maps:get(shared_cpu_ids, L2C, []))};
+                    [] -> {undefined, undefined}
+                end
         end,
     {L1I, L1D, L2Size, CpusPerL2}.
 
 extract_cpu_l3_size(CpuId, Caches) ->
     first_defined([
-        maps:get(size_bytes, C, undefined)
+        opt_pos_int(maps:get(size_bytes, C, undefined))
         || C <- Caches,
            maps:get(level, C) =:= 3,
            lists:member(CpuId, maps:get(shared_cpu_ids, C, []))
@@ -2257,18 +2448,18 @@ fmt_range(A, B) -> integer_to_list(A) ++ "-" ++ integer_to_list(B).
 %% ---------------- /proc/cpuinfo Parser ----------------
 
 parse_proc_cpuinfo(<<>>) ->
-    #{per_cpu => #{}, common_features => [], riscv_isas => []};
+    #{per_cpu => #{}, common_features => [], riscv_isas => [], riscv_harts => []};
 parse_proc_cpuinfo(Bin) ->
     Blocks = binary:split(Bin, <<"\n\n">>, [global, trim_all]),
-    {PerCpu, FeatLists, Brand, Vendor, RiscvIsas, UarchTop, MvidTop, MarchTop, MimpTop} = lists:foldl(
-        fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc, UAcc, MVAcc, MAAcc, MIAcc}) ->
+    {PerCpu, FeatLists, Brand, Vendor, RiscvIsas, RiscvHarts} = lists:foldl(
+        fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc, HAcc}) ->
             KV = parse_cpuinfo_block(Block),
             ProcId = parse_opt_int(maps:get(<<"processor">>, KV, undefined)),
             Brand1 = first_bin(BAcc, maps:get(<<"model name">>, KV, maps:get(<<"hardware">>, KV, undefined))),
             Vendor1 = first_bin(VAcc, maps:get(<<"vendor_id">>, KV, undefined)),
             HartIsa = maps:get(<<"hart isa">>, KV, undefined),
             GlobalIsa = maps:get(<<"isa">>, KV, undefined),
-            EffIsa = empty_to_undef(first_bin(HartIsa, GlobalIsa)),
+            EffIsa = first_bin(HartIsa, GlobalIsa),
             Riscv1 =
                 case EffIsa of
                     RBin when is_binary(RBin), byte_size(RBin) > 0 -> [RBin | RAcc];
@@ -2278,10 +2469,15 @@ parse_proc_cpuinfo(Bin) ->
             MvendorId = parse_opt_pos_hex(maps:get(<<"mvendorid">>, KV, undefined)),
             MarchId = parse_opt_pos_hex(maps:get(<<"marchid">>, KV, undefined)),
             MimpId = parse_opt_pos_hex(maps:get(<<"mimpid">>, KV, undefined)),
-            UAcc1 = first_bin(UAcc, Uarch),
-            MVAcc1 = first_defined([MVAcc, MvendorId]),
-            MAAcc1 = first_defined([MAAcc, MarchId]),
-            MIAcc1 = first_defined([MIAcc, MimpId]),
+            HartInfo0 = maybe_put_def(#{}, uarch, Uarch),
+            HartInfo1 = maybe_put_def(HartInfo0, mvendorid, MvendorId),
+            HartInfo2 = maybe_put_def(HartInfo1, marchid, MarchId),
+            HartInfo = maybe_put_def(HartInfo2, mimpid, MimpId),
+            HAcc1 =
+                case map_size(HartInfo) > 0 of
+                    true -> [{ProcId, HartInfo} | HAcc];
+                    false -> HAcc
+                end,
             FeatsBin = maps:get(<<"features">>, KV, maps:get(<<"flags">>, KV, undefined)),
             FAcc1 =
                 case FeatsBin of
@@ -2303,18 +2499,15 @@ parse_proc_cpuinfo(Bin) ->
                                 _ ->
                                     #{}
                             end,
-                        Info1 = maybe_put_def(Info0, uarch, Uarch),
-                        Info2 = maybe_put_def(Info1, mvendorid, MvendorId),
-                        Info3 = maybe_put_def(Info2, marchid, MarchId),
-                        Info4 = maybe_put_def(Info3, mimpid, MimpId),
-                        Info5 = maybe_put_def(Info4, riscv_isa, EffIsa),
-                        PAcc#{Id => Info5};
+                        Info1 = maps:merge(Info0, HartInfo),
+                        Info2 = maybe_put_def(Info1, riscv_isa, EffIsa),
+                        PAcc#{Id => Info2};
                     _ ->
                         PAcc
                 end,
-            {PAcc1, FAcc1, Brand1, Vendor1, Riscv1, UAcc1, MVAcc1, MAAcc1, MIAcc1}
+            {PAcc1, FAcc1, Brand1, Vendor1, Riscv1, HAcc1}
         end,
-        {#{}, [], undefined, undefined, [], undefined, undefined, undefined, undefined},
+        {#{}, [], undefined, undefined, [], []},
         Blocks
     ),
     CommonFeats = intersect_lists(FeatLists),
@@ -2324,10 +2517,7 @@ parse_proc_cpuinfo(Bin) ->
         brand => Brand,
         vendor => Vendor,
         riscv_isas => lists:reverse(RiscvIsas),
-        uarch => empty_to_undef(UarchTop),
-        mvendorid => MvidTop,
-        marchid => MarchTop,
-        mimpid => MimpTop
+        riscv_harts => lists:reverse(RiscvHarts)
     }.
 
 parse_cpuinfo_block(Block) ->
@@ -2400,7 +2590,7 @@ decode_arm_part(_, _) -> undefined.
 
 %% ---------------- RISC-V Vendor & Microarchitecture Decoders ----------------
 
-%% Verified against JEDEC JEP106 ((bank << 7) | offset) and Linux kernel
+%% Verified against JEDEC JEP106 (((bank_1based - 1) << 7) | offset) and Linux kernel
 %% arch/riscv/include/asm/vendorid_list.h + tools/perf/pmu-events/arch/riscv/mapfile.csv.
 -spec decode_riscv_mvendorid(non_neg_integer() | undefined) -> binary() | undefined.
 decode_riscv_mvendorid(16#029) -> <<"Microchip">>;
@@ -2458,8 +2648,13 @@ decode_riscv_vendor_from_uarch(_) ->
 -spec decode_riscv_microarch(binary() | undefined, non_neg_integer() | undefined, non_neg_integer() | undefined) ->
     binary() | undefined.
 decode_riscv_microarch(Uarch, MvendorId, MarchId) ->
+    decode_riscv_microarch(riscv64, Uarch, MvendorId, MarchId).
+
+-spec decode_riscv_microarch(atom(), binary() | undefined, non_neg_integer() | undefined, non_neg_integer() | undefined) ->
+    binary() | undefined.
+decode_riscv_microarch(Arch, Uarch, MvendorId, MarchId) ->
     case decode_riscv_uarch(Uarch) of
-        undefined -> decode_riscv_marchid(MvendorId, MarchId);
+        undefined -> decode_riscv_marchid(Arch, MvendorId, MarchId);
         Name -> Name
     end.
 
@@ -2504,16 +2699,19 @@ decode_riscv_uarch(Uarch) when is_binary(Uarch), byte_size(Uarch) > 0 ->
 decode_riscv_uarch(_) ->
     undefined.
 
-decode_riscv_marchid(16#489, 16#8000000000000007) -> <<"SiFive 7-Series">>;
-decode_riscv_marchid(16#489, 16#80000007) -> <<"SiFive 7-Series">>;
-decode_riscv_marchid(16#489, 16#8000000000000008) -> <<"SiFive P550">>;
-decode_riscv_marchid(16#489, 16#80000008) -> <<"SiFive P550">>;
-decode_riscv_marchid(16#710, 16#8000000058000001) -> <<"SpacemiT X60">>;
-decode_riscv_marchid(16#31e, 16#8000000000008a45) -> <<"Andes AX45">>;
-decode_riscv_marchid(16#67e, 16#80000000db000080) -> <<"StarFive Dubhe-80">>;
-decode_riscv_marchid(16#67e, 16#80000000db000090) -> <<"StarFive Dubhe-90">>;
-decode_riscv_marchid(16#602, 16#3) -> <<"OpenHW CVA6">>;
-decode_riscv_marchid(_, _) -> undefined.
+-spec decode_riscv_marchid(atom(), non_neg_integer() | undefined, non_neg_integer() | undefined) ->
+    binary() | undefined.
+decode_riscv_marchid(riscv64, 16#489, 16#8000000000000007) -> <<"SiFive 7-Series">>;
+decode_riscv_marchid(riscv32, 16#489, 16#80000007) -> <<"SiFive 7-Series">>;
+decode_riscv_marchid(riscv64, 16#489, 16#8000000000000008) -> <<"SiFive P550">>;
+decode_riscv_marchid(riscv32, 16#489, 16#80000008) -> <<"SiFive P550">>;
+decode_riscv_marchid(riscv64, 16#710, 16#8000000058000001) -> <<"SpacemiT X60">>;
+decode_riscv_marchid(riscv64, 16#31e, 16#8000000000008a45) -> <<"Andes AX45">>;
+decode_riscv_marchid(riscv64, 16#67e, 16#80000000db000080) -> <<"StarFive Dubhe-80">>;
+decode_riscv_marchid(riscv64, 16#67e, 16#80000000db000090) -> <<"StarFive Dubhe-90">>;
+%% Open-source architecture IDs (MSB = 0) are allocated globally independent of mvendorid.
+decode_riscv_marchid(Arch, _MvendorId, 16#3) when Arch =:= riscv64; Arch =:= riscv32 -> <<"CVA6">>;
+decode_riscv_marchid(_, _, _) -> undefined.
 
 %% ---------------- Size & Generic Helpers ----------------
 
@@ -2608,21 +2806,43 @@ strip_undefined(List) when is_list(List) ->
 strip_undefined(Other) ->
     Other.
 
-first_bin(undefined, B) when is_binary(B), byte_size(B) > 0 -> B;
-first_bin(<<>>, B) when is_binary(B), byte_size(B) > 0 -> B;
-first_bin(A, _) -> A.
+first_bin(A, _B) when is_binary(A), byte_size(A) > 0 -> A;
+first_bin(_A, B) when is_binary(B), byte_size(B) > 0 -> B;
+first_bin(_, _) -> undefined.
 
 parse_opt_int(undefined) -> undefined;
 parse_opt_int(Bin) ->
     try list_to_integer(string:trim(binary_to_list(Bin))) catch _:_ -> undefined end.
 
 parse_opt_hex(undefined) -> undefined;
-parse_opt_hex(Bin) ->
+parse_opt_hex(Bin) when is_binary(Bin) ->
     case string:trim(binary_to_list(Bin)) of
-        "0x" ++ H -> try list_to_integer(H, 16) catch _:_ -> undefined end;
-        "0X" ++ H -> try list_to_integer(H, 16) catch _:_ -> undefined end;
+        "0x" ++ H -> parse_hex_digits(H);
+        "0X" ++ H -> parse_hex_digits(H);
         _ -> undefined
+    end;
+parse_opt_hex(_) ->
+    undefined.
+
+parse_hex_digits([]) ->
+    undefined;
+parse_hex_digits(H) ->
+    case lists:all(fun is_hex_digit/1, H) of
+        true ->
+            try list_to_integer(H, 16) of
+                V when V >= 0, V =< 16#ffffffffffffffff -> V;
+                _ -> undefined
+            catch
+                _:_ -> undefined
+            end;
+        false ->
+            undefined
     end.
+
+is_hex_digit(C) ->
+    (C >= $0 andalso C =< $9) orelse
+    (C >= $a andalso C =< $f) orelse
+    (C >= $A andalso C =< $F).
 
 parse_opt_pos_hex(Bin) ->
     case parse_opt_hex(Bin) of
