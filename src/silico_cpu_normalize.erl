@@ -6,6 +6,8 @@
     beam_sct/1,
     format_topology/1,
     decode_midr/1,
+    decode_riscv_mvendorid/1,
+    decode_riscv_microarch/3,
     parse_size_bytes/1
 ]).
 
@@ -16,10 +18,10 @@ normalize(Raw, Method) when is_map(Raw) ->
     Endian = maps:get(endian, Raw, little),
     PtrBits = maps:get(ptr_bits, Raw, 64),
     ProcInfo = parse_proc_cpuinfo(maps:get(proc_cpuinfo, Raw, <<>>)),
-    Host = build_host(Raw, ProcInfo, Os, Arch, Endian, PtrBits),
     Memory = build_memory(Raw, Arch),
     Isa = build_isa(Raw, ProcInfo, Arch),
     {Topo, AffinityIds} = build_topology(Raw, ProcInfo, Os, Arch, Memory),
+    Host = build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits),
     Affinity = build_affinity(Raw, Os, AffinityIds, Method),
     Probe = #{
         method => Method,
@@ -36,16 +38,26 @@ normalize(Raw, Method) when is_map(Raw) ->
 
 %% ---------------- Host & Memory ----------------
 
-build_host(Raw, ProcInfo, Os, Arch, Endian, PtrBits) ->
+build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
+    Brand0 = empty_to_undef(first_bin(maps:get(brand, Raw, undefined), maps:get(brand, ProcInfo, undefined))),
     Brand =
-        case maps:get(brand, Raw, undefined) of
-            B when is_binary(B), byte_size(B) > 0 -> B;
-            _ -> maps:get(brand, ProcInfo, undefined)
+        case {Brand0, Arch} of
+            {B, _} when is_binary(B), byte_size(B) > 0 ->
+                B;
+            {_, R} when R =:= riscv64; R =:= riscv32 ->
+                infer_riscv_brand(Raw, ProcInfo, Topo);
+            _ ->
+                undefined
         end,
+    Vendor0 = empty_to_undef(first_bin(maps:get(vendor, Raw, undefined), maps:get(vendor, ProcInfo, undefined))),
     Vendor =
-        case maps:get(vendor, Raw, undefined) of
-            V when is_binary(V), byte_size(V) > 0 -> V;
-            _ -> maps:get(vendor, ProcInfo, undefined)
+        case {Vendor0, Arch} of
+            {V, _} when is_binary(V), byte_size(V) > 0 ->
+                V;
+            {_, R2} when R2 =:= riscv64; R2 =:= riscv32 ->
+                infer_riscv_vendor(Raw, ProcInfo);
+            _ ->
+                undefined
         end,
     Base = #{
         os => Os,
@@ -59,6 +71,57 @@ build_host(Raw, ProcInfo, Os, Arch, Endian, PtrBits) ->
         Abi when is_binary(Abi), byte_size(Abi) > 0 -> Base#{libc_abi => Abi};
         _ -> Base
     end.
+
+infer_riscv_vendor(Raw, ProcInfo) ->
+    MvendorId = first_defined([
+        maps:get(mvendorid, ProcInfo, undefined),
+        opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined))
+    ]),
+    case decode_riscv_mvendorid(MvendorId) of
+        undefined ->
+            decode_riscv_vendor_from_uarch(maps:get(uarch, ProcInfo, undefined));
+        V ->
+            V
+    end.
+
+infer_riscv_brand(Raw, ProcInfo, Topo) ->
+    case clean_dt_string(maps:get(dt_model, Raw, undefined)) of
+        DtModel when is_binary(DtModel), byte_size(DtModel) > 0 ->
+            DtModel;
+        _ ->
+            TopoMicroarch = first_defined([
+                maps:get(microarch, Pl, undefined)
+                || Pl <- maps:get(perf_levels, Topo, [])
+            ]),
+            case TopoMicroarch of
+                M when is_binary(M), byte_size(M) > 0 ->
+                    M;
+                _ ->
+                    Mvid = first_defined([
+                        maps:get(mvendorid, ProcInfo, undefined),
+                        opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined))
+                    ]),
+                    March = first_defined([
+                        maps:get(marchid, ProcInfo, undefined),
+                        opt_pos_int(maps:get(riscv_marchid, Raw, undefined))
+                    ]),
+                    decode_riscv_microarch(maps:get(uarch, ProcInfo, undefined), Mvid, March)
+            end
+    end.
+
+clean_dt_string(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
+    Head =
+        case binary:split(Bin, <<0>>) of
+            [H | _] -> H;
+            _ -> Bin
+        end,
+    case string:trim(Head) of
+        <<>> -> undefined;
+        Trimmed when is_binary(Trimmed), byte_size(Trimmed) > 0 -> Trimmed;
+        _ -> undefined
+    end;
+clean_dt_string(_) ->
+    undefined.
 
 build_memory(Raw, Arch) ->
     PageSize = maps:get(page_size, Raw, undefined),
@@ -157,11 +220,17 @@ extract_isa_features(Raw, ProcInfo, x86_64) ->
     VExt = lists:usort(maps:get(vendor_extensions, Raw, [])),
     {All, VExt};
 extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv32 ->
-    IsaStrs = maps:get(riscv_isas, ProcInfo, []),
+    IsaStrs = select_online_riscv_isas(Raw, ProcInfo),
     {Std, Vend} =
         case IsaStrs of
             [] ->
-                {[], []};
+                HwprobeFeats = [
+                    F
+                    || F <- [normalize_riscv_feat(X) || X <- maps:get(riscv_hwprobe_features, Raw, [])],
+                       F =/= undefined
+                ],
+                HwcapFeats = decode_linux_riscv_hwcap(maps:get(linux_hwcap, Raw, 0)),
+                {lists:usort(HwprobeFeats ++ HwcapFeats), []};
             _ ->
                 Parsed = [parse_riscv_isa(S) || S <- IsaStrs],
                 StdLists = [S || {S, _} <- Parsed],
@@ -502,6 +571,134 @@ normalize_x86_feat(Bin) when is_binary(Bin) ->
     end;
 normalize_x86_feat(_) -> undefined.
 
+select_online_riscv_isas(Raw, ProcInfo) ->
+    PerCpu = maps:get(per_cpu, ProcInfo, #{}),
+    OnlineIds = [
+        maps:get(id, C)
+        || C <- maps:get(linux_cpus, Raw, []),
+           maps:get(online, C, true)
+    ],
+    OnlinePerCpuIsas = [
+        Isa
+        || Id <- OnlineIds,
+           PInfo <- [maps:get(Id, PerCpu, #{})],
+           Isa <- [maps:get(riscv_isa, PInfo, undefined)],
+           is_binary(Isa), byte_size(Isa) > 0
+    ],
+    case OnlinePerCpuIsas of
+        [_ | _] -> OnlinePerCpuIsas;
+        [] -> maps:get(riscv_isas, ProcInfo, [])
+    end.
+
+decode_linux_riscv_hwcap(Hw) when is_integer(Hw), Hw > 0 ->
+    %% Verified against Linux kernel UAPI arch/riscv/include/uapi/asm/hwcap.h
+    %% where each single-letter extension sits at bit (letter - 'a').
+    Bits = [
+        {0, rva},
+        {1, rvb},
+        {2, rvc},
+        {3, rvd},
+        {5, rvf},
+        {7, rvh},
+        {8, rvi},
+        {12, rvm},
+        {21, v1_0}
+    ],
+    [Name || {Bit, Name} <- Bits, (Hw band (1 bsl Bit)) =/= 0];
+decode_linux_riscv_hwcap(_) ->
+    [].
+
+normalize_riscv_feat(F) when is_atom(F) -> F;
+normalize_riscv_feat(Bin) when is_binary(Bin) ->
+    case string:lowercase(binary_to_list(Bin)) of
+        "rvi" -> rvi;
+        "rvm" -> rvm;
+        "rva" -> rva;
+        "rvf" -> rvf;
+        "rvd" -> rvd;
+        "rvc" -> rvc;
+        "rvb" -> rvb;
+        "rvh" -> rvh;
+        "v1_0" -> v1_0;
+        "v" -> v1_0;
+        Other -> normalize_riscv_multi_ext(Other)
+    end;
+normalize_riscv_feat(_) ->
+    undefined.
+
+normalize_riscv_multi_ext("za64rs") -> za64rs;
+normalize_riscv_multi_ext("zaamo") -> zaamo;
+normalize_riscv_multi_ext("zabha") -> zabha;
+normalize_riscv_multi_ext("zacas") -> zacas;
+normalize_riscv_multi_ext("zalasr") -> zalasr;
+normalize_riscv_multi_ext("zalrsc") -> zalrsc;
+normalize_riscv_multi_ext("zawrs") -> zawrs;
+normalize_riscv_multi_ext("zba") -> zba;
+normalize_riscv_multi_ext("zbb") -> zbb;
+normalize_riscv_multi_ext("zbc") -> zbc;
+normalize_riscv_multi_ext("zbkb") -> zbkb;
+normalize_riscv_multi_ext("zbkc") -> zbkc;
+normalize_riscv_multi_ext("zbkx") -> zbkx;
+normalize_riscv_multi_ext("zbs") -> zbs;
+normalize_riscv_multi_ext("zca") -> zca;
+normalize_riscv_multi_ext("zcb") -> zcb;
+normalize_riscv_multi_ext("zcd") -> zcd;
+normalize_riscv_multi_ext("zcf") -> zcf;
+normalize_riscv_multi_ext("zcmop") -> zcmop;
+normalize_riscv_multi_ext("zfa") -> zfa;
+normalize_riscv_multi_ext("zfbfmin") -> zfbfmin;
+normalize_riscv_multi_ext("zfh") -> zfh;
+normalize_riscv_multi_ext("zfhmin") -> zfhmin;
+normalize_riscv_multi_ext("zic64b") -> zic64b;
+normalize_riscv_multi_ext("zicbom") -> zicbom;
+normalize_riscv_multi_ext("zicbop") -> zicbop;
+normalize_riscv_multi_ext("zicboz") -> zicboz;
+normalize_riscv_multi_ext("zicntr") -> zicntr;
+normalize_riscv_multi_ext("zicond") -> zicond;
+normalize_riscv_multi_ext("zicsr") -> zicsr;
+normalize_riscv_multi_ext("zifencei") -> zifencei;
+normalize_riscv_multi_ext("zihintntl") -> zihintntl;
+normalize_riscv_multi_ext("zihintpause") -> zihintpause;
+normalize_riscv_multi_ext("zihpm") -> zihpm;
+normalize_riscv_multi_ext("zimop") -> zimop;
+normalize_riscv_multi_ext("zk") -> zk;
+normalize_riscv_multi_ext("zkn") -> zkn;
+normalize_riscv_multi_ext("zknd") -> zknd;
+normalize_riscv_multi_ext("zkne") -> zkne;
+normalize_riscv_multi_ext("zknh") -> zknh;
+normalize_riscv_multi_ext("zkr") -> zkr;
+normalize_riscv_multi_ext("zks") -> zks;
+normalize_riscv_multi_ext("zksed") -> zksed;
+normalize_riscv_multi_ext("zksh") -> zksh;
+normalize_riscv_multi_ext("zkt") -> zkt;
+normalize_riscv_multi_ext("ztso") -> ztso;
+normalize_riscv_multi_ext("zvbb") -> zvbb;
+normalize_riscv_multi_ext("zvbc") -> zvbc;
+normalize_riscv_multi_ext("zve32f") -> zve32f;
+normalize_riscv_multi_ext("zve32x") -> zve32x;
+normalize_riscv_multi_ext("zve64d") -> zve64d;
+normalize_riscv_multi_ext("zve64f") -> zve64f;
+normalize_riscv_multi_ext("zve64x") -> zve64x;
+normalize_riscv_multi_ext("zvfbfmin") -> zvfbfmin;
+normalize_riscv_multi_ext("zvfbfwma") -> zvfbfwma;
+normalize_riscv_multi_ext("zvfh") -> zvfh;
+normalize_riscv_multi_ext("zvfhmin") -> zvfhmin;
+normalize_riscv_multi_ext("zvkb") -> zvkb;
+normalize_riscv_multi_ext("zvkg") -> zvkg;
+normalize_riscv_multi_ext("zvkn") -> zvkn;
+normalize_riscv_multi_ext("zvknc") -> zvknc;
+normalize_riscv_multi_ext("zvkned") -> zvkned;
+normalize_riscv_multi_ext("zvkng") -> zvkng;
+normalize_riscv_multi_ext("zvknha") -> zvknha;
+normalize_riscv_multi_ext("zvknhb") -> zvknhb;
+normalize_riscv_multi_ext("zvks") -> zvks;
+normalize_riscv_multi_ext("zvksc") -> zvksc;
+normalize_riscv_multi_ext("zvksed") -> zvksed;
+normalize_riscv_multi_ext("zvksg") -> zvksg;
+normalize_riscv_multi_ext("zvksh") -> zvksh;
+normalize_riscv_multi_ext("zvkt") -> zvkt;
+normalize_riscv_multi_ext(_) -> undefined.
+
 parse_riscv_isa(<<>>) ->
     {[], []};
 parse_riscv_isa(Bin) ->
@@ -543,78 +740,11 @@ parse_riscv_isa(Bin) ->
                 "xsmt" ++ _ -> {SAcc, [list_to_binary("spacemit." ++ Tok) | VAcc]};
                 "xsfv" ++ _ -> {SAcc, [list_to_binary("sifive." ++ Tok) | VAcc]};
                 "x" ++ _ -> {SAcc, [list_to_binary(Tok) | VAcc]};
-                "za64rs" -> {[za64rs | SAcc], VAcc};
-                "zaamo" -> {[zaamo | SAcc], VAcc};
-                "zabha" -> {[zabha | SAcc], VAcc};
-                "zacas" -> {[zacas | SAcc], VAcc};
-                "zalasr" -> {[zalasr | SAcc], VAcc};
-                "zalrsc" -> {[zalrsc | SAcc], VAcc};
-                "zawrs" -> {[zawrs | SAcc], VAcc};
-                "zba" -> {[zba | SAcc], VAcc};
-                "zbb" -> {[zbb | SAcc], VAcc};
-                "zbc" -> {[zbc | SAcc], VAcc};
-                "zbkb" -> {[zbkb | SAcc], VAcc};
-                "zbkc" -> {[zbkc | SAcc], VAcc};
-                "zbkx" -> {[zbkx | SAcc], VAcc};
-                "zbs" -> {[zbs | SAcc], VAcc};
-                "zca" -> {[zca | SAcc], VAcc};
-                "zcb" -> {[zcb | SAcc], VAcc};
-                "zcd" -> {[zcd | SAcc], VAcc};
-                "zcf" -> {[zcf | SAcc], VAcc};
-                "zcmop" -> {[zcmop | SAcc], VAcc};
-                "zfa" -> {[zfa | SAcc], VAcc};
-                "zfbfmin" -> {[zfbfmin | SAcc], VAcc};
-                "zfh" -> {[zfh | SAcc], VAcc};
-                "zfhmin" -> {[zfhmin | SAcc], VAcc};
-                "zic64b" -> {[zic64b | SAcc], VAcc};
-                "zicbom" -> {[zicbom | SAcc], VAcc};
-                "zicbop" -> {[zicbop | SAcc], VAcc};
-                "zicboz" -> {[zicboz | SAcc], VAcc};
-                "zicntr" -> {[zicntr | SAcc], VAcc};
-                "zicond" -> {[zicond | SAcc], VAcc};
-                "zicsr" -> {[zicsr | SAcc], VAcc};
-                "zifencei" -> {[zifencei | SAcc], VAcc};
-                "zihintntl" -> {[zihintntl | SAcc], VAcc};
-                "zihintpause" -> {[zihintpause | SAcc], VAcc};
-                "zihpm" -> {[zihpm | SAcc], VAcc};
-                "zimop" -> {[zimop | SAcc], VAcc};
-                "zk" -> {[zk | SAcc], VAcc};
-                "zkn" -> {[zkn | SAcc], VAcc};
-                "zknd" -> {[zknd | SAcc], VAcc};
-                "zkne" -> {[zkne | SAcc], VAcc};
-                "zknh" -> {[zknh | SAcc], VAcc};
-                "zkr" -> {[zkr | SAcc], VAcc};
-                "zks" -> {[zks | SAcc], VAcc};
-                "zksed" -> {[zksed | SAcc], VAcc};
-                "zksh" -> {[zksh | SAcc], VAcc};
-                "zkt" -> {[zkt | SAcc], VAcc};
-                "ztso" -> {[ztso | SAcc], VAcc};
-                "zvbb" -> {[zvbb | SAcc], VAcc};
-                "zvbc" -> {[zvbc | SAcc], VAcc};
-                "zve32f" -> {[zve32f | SAcc], VAcc};
-                "zve32x" -> {[zve32x | SAcc], VAcc};
-                "zve64d" -> {[zve64d | SAcc], VAcc};
-                "zve64f" -> {[zve64f | SAcc], VAcc};
-                "zve64x" -> {[zve64x | SAcc], VAcc};
-                "zvfbfmin" -> {[zvfbfmin | SAcc], VAcc};
-                "zvfbfwma" -> {[zvfbfwma | SAcc], VAcc};
-                "zvfh" -> {[zvfh | SAcc], VAcc};
-                "zvfhmin" -> {[zvfhmin | SAcc], VAcc};
-                "zvkb" -> {[zvkb | SAcc], VAcc};
-                "zvkg" -> {[zvkg | SAcc], VAcc};
-                "zvkn" -> {[zvkn | SAcc], VAcc};
-                "zvknc" -> {[zvknc | SAcc], VAcc};
-                "zvkned" -> {[zvkned | SAcc], VAcc};
-                "zvkng" -> {[zvkng | SAcc], VAcc};
-                "zvknha" -> {[zvknha | SAcc], VAcc};
-                "zvknhb" -> {[zvknhb | SAcc], VAcc};
-                "zvks" -> {[zvks | SAcc], VAcc};
-                "zvksc" -> {[zvksc | SAcc], VAcc};
-                "zvksed" -> {[zvksed | SAcc], VAcc};
-                "zvksg" -> {[zvksg | SAcc], VAcc};
-                "zvksh" -> {[zvksh | SAcc], VAcc};
-                "zvkt" -> {[zvkt | SAcc], VAcc};
-                _ -> {SAcc, VAcc}
+                _ ->
+                    case normalize_riscv_multi_ext(Tok) of
+                        undefined -> {SAcc, VAcc};
+                        Feat -> {[Feat | SAcc], VAcc}
+                    end
             end
         end,
         {[], []},
@@ -1164,12 +1294,18 @@ build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
     CpuToNuma = build_cpu_to_numa(NumaNodes),
 
     %% Enrich each CPU with microarch & core_type hint
+    RiscvIdFallback = {
+        opt_pos_int(maps:get(riscv_mvendorid, Raw, undefined)),
+        opt_pos_int(maps:get(riscv_marchid, Raw, undefined))
+    },
     Enriched = lists:map(
         fun(C) ->
             Id = maps:get(id, C),
             PInfo = maps:get(Id, ProcPerCpu, #{}),
             Midr = maps:get(midr, C, maps:get(midr, PInfo, undefined)),
-            {Microarch, CoreHint} = infer_linux_microarch(Arch, Id, Midr, IntelCoreSet, IntelAtomSet, IntelLowPowerSet),
+            {Microarch, CoreHint} = infer_linux_microarch(
+                Arch, Id, Midr, PInfo, RiscvIdFallback, IntelCoreSet, IntelAtomSet, IntelLowPowerSet
+            ),
             C1 = C#{
                 microarch => Microarch,
                 core_hint => CoreHint,
@@ -1197,7 +1333,7 @@ build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
     {ClockDomains, CpuToClockDom} = build_clock_domains(OnlineEnriched),
 
     %% Build performance tiers ranked fastest-first (immune to per-core boost jitter)
-    {PerfLevels, CpuToRank} = build_linux_perf_levels(OnlineEnriched, Caches, ClockDomains, CpuToClockDom, Arch),
+    {PerfLevels, CpuToRank} = build_linux_perf_levels(Raw, OnlineEnriched, Caches, ClockDomains, CpuToClockDom, Arch),
 
     %% Build hardware clusters (sysfs cluster_id -> DVFS -> perf_level)
     {Clusters, CpuToClusterId} = build_linux_clusters(OnlineEnriched, Caches, ClockDomains, CpuToClockDom, CpuToRank),
@@ -1269,16 +1405,22 @@ build_linux_topology(Raw, LinuxCpus0, ProcInfo, Arch, _Memory) ->
     },
     {Topo, AffinityIds}.
 
-infer_linux_microarch(aarch64, _Id, Midr, _CoreSet, _AtomSet, _LpSet) when is_integer(Midr), Midr > 0 ->
+infer_linux_microarch(aarch64, _Id, Midr, _PInfo, _RiscvFb, _CoreSet, _AtomSet, _LpSet) when is_integer(Midr), Midr > 0 ->
     {decode_midr(Midr), arm};
-infer_linux_microarch(x86_64, Id, _Midr, CoreSet, AtomSet, LpSet) ->
+infer_linux_microarch(x86_64, Id, _Midr, _PInfo, _RiscvFb, CoreSet, AtomSet, LpSet) ->
     case {sets:is_element(Id, CoreSet), sets:is_element(Id, AtomSet), sets:is_element(Id, LpSet)} of
         {true, _, _} -> {undefined, p_core};
         {_, true, _} -> {undefined, e_core};
         {_, _, true} -> {undefined, lp_e_core};
         _ -> {undefined, unknown}
     end;
-infer_linux_microarch(_, _, _, _, _, _) ->
+infer_linux_microarch(Arch, _Id, _Midr, PInfo, {FbMvid, FbMarch}, _CoreSet, _AtomSet, _LpSet)
+  when Arch =:= riscv64; Arch =:= riscv32 ->
+    Uarch = maps:get(uarch, PInfo, undefined),
+    Mvid = first_defined([maps:get(mvendorid, PInfo, undefined), FbMvid]),
+    March = first_defined([maps:get(marchid, PInfo, undefined), FbMarch]),
+    {decode_riscv_microarch(Uarch, Mvid, March), unknown};
+infer_linux_microarch(_, _, _, _, _, _, _, _) ->
     {undefined, unknown}.
 
 build_cpu_to_numa(NumaNodes) ->
@@ -1380,7 +1522,7 @@ build_clock_domains(Cpus) ->
     ),
     {Domains, CpuMap}.
 
-build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
+build_linux_perf_levels(Raw, Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
     %% Avoid splitting homogeneous CPUs on per-core boost jitter (Intel Turbo Boost Max 3.0 /
     %% AMD preferred-core CPPC / Linux >= 6.13 x86 cpu_capacity ITMT values) or a single offline
     %% SMT sibling. Group by architectural signals:
@@ -1445,7 +1587,18 @@ build_linux_perf_levels(Cpus, Caches, ClockDomains, CpuToClockDom, Arch) ->
             CpuIds = lists:sort([maps:get(id, M) || M <- Members]),
             PhysCores = count_linux_physical_cores(Members),
             Role = classify_linux_role(Rank, NumTiers, Cap, Hint),
-            {L1I, L1D, L2, CpusPerL2} = extract_tier_caches(CpuIds, Caches),
+            {L1I0, L1D0, L20, CpusPerL2} = extract_tier_caches(CpuIds, Caches),
+            {L1I, L1D, L2} =
+                case NumTiers of
+                    1 ->
+                        {
+                            first_defined([L1I0, opt_pos_int(maps:get(l1i_bytes, Raw, undefined))]),
+                            first_defined([L1D0, opt_pos_int(maps:get(l1d_bytes, Raw, undefined))]),
+                            first_defined([L20, opt_pos_int(maps:get(l2_bytes, Raw, undefined))])
+                        };
+                    _ ->
+                        {L1I0, L1D0, L20}
+                end,
             Pl = #{
                 rank => Rank,
                 name => undefined,
@@ -2107,17 +2260,28 @@ parse_proc_cpuinfo(<<>>) ->
     #{per_cpu => #{}, common_features => [], riscv_isas => []};
 parse_proc_cpuinfo(Bin) ->
     Blocks = binary:split(Bin, <<"\n\n">>, [global, trim_all]),
-    {PerCpu, FeatLists, Brand, Vendor, RiscvIsas} = lists:foldl(
-        fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc}) ->
+    {PerCpu, FeatLists, Brand, Vendor, RiscvIsas, UarchTop, MvidTop, MarchTop, MimpTop} = lists:foldl(
+        fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc, UAcc, MVAcc, MAAcc, MIAcc}) ->
             KV = parse_cpuinfo_block(Block),
             ProcId = parse_opt_int(maps:get(<<"processor">>, KV, undefined)),
             Brand1 = first_bin(BAcc, maps:get(<<"model name">>, KV, maps:get(<<"hardware">>, KV, undefined))),
             Vendor1 = first_bin(VAcc, maps:get(<<"vendor_id">>, KV, undefined)),
+            HartIsa = maps:get(<<"hart isa">>, KV, undefined),
+            GlobalIsa = maps:get(<<"isa">>, KV, undefined),
+            EffIsa = empty_to_undef(first_bin(HartIsa, GlobalIsa)),
             Riscv1 =
-                case maps:get(<<"isa">>, KV, undefined) of
+                case EffIsa of
                     RBin when is_binary(RBin), byte_size(RBin) > 0 -> [RBin | RAcc];
                     _ -> RAcc
                 end,
+            Uarch = empty_to_undef(maps:get(<<"uarch">>, KV, undefined)),
+            MvendorId = parse_opt_pos_hex(maps:get(<<"mvendorid">>, KV, undefined)),
+            MarchId = parse_opt_pos_hex(maps:get(<<"marchid">>, KV, undefined)),
+            MimpId = parse_opt_pos_hex(maps:get(<<"mimpid">>, KV, undefined)),
+            UAcc1 = first_bin(UAcc, Uarch),
+            MVAcc1 = first_defined([MVAcc, MvendorId]),
+            MAAcc1 = first_defined([MAAcc, MarchId]),
+            MIAcc1 = first_defined([MIAcc, MimpId]),
             FeatsBin = maps:get(<<"features">>, KV, maps:get(<<"flags">>, KV, undefined)),
             FAcc1 =
                 case FeatsBin of
@@ -2132,20 +2296,25 @@ parse_proc_cpuinfo(Bin) ->
             PAcc1 =
                 case ProcId of
                     Id when is_integer(Id) ->
-                        Info =
+                        Info0 =
                             case {Impl, Part} of
                                 {I, P} when is_integer(I), is_integer(P) ->
                                     #{midr => (I bsl 24) bor (P bsl 4)};
                                 _ ->
                                     #{}
                             end,
-                        PAcc#{Id => Info};
+                        Info1 = maybe_put_def(Info0, uarch, Uarch),
+                        Info2 = maybe_put_def(Info1, mvendorid, MvendorId),
+                        Info3 = maybe_put_def(Info2, marchid, MarchId),
+                        Info4 = maybe_put_def(Info3, mimpid, MimpId),
+                        Info5 = maybe_put_def(Info4, riscv_isa, EffIsa),
+                        PAcc#{Id => Info5};
                     _ ->
                         PAcc
                 end,
-            {PAcc1, FAcc1, Brand1, Vendor1, Riscv1}
+            {PAcc1, FAcc1, Brand1, Vendor1, Riscv1, UAcc1, MVAcc1, MAAcc1, MIAcc1}
         end,
-        {#{}, [], undefined, undefined, []},
+        {#{}, [], undefined, undefined, [], undefined, undefined, undefined, undefined},
         Blocks
     ),
     CommonFeats = intersect_lists(FeatLists),
@@ -2154,7 +2323,11 @@ parse_proc_cpuinfo(Bin) ->
         common_features => CommonFeats,
         brand => Brand,
         vendor => Vendor,
-        riscv_isas => lists:reverse(RiscvIsas)
+        riscv_isas => lists:reverse(RiscvIsas),
+        uarch => empty_to_undef(UarchTop),
+        mvendorid => MvidTop,
+        marchid => MarchTop,
+        mimpid => MimpTop
     }.
 
 parse_cpuinfo_block(Block) ->
@@ -2224,6 +2397,123 @@ decode_arm_part(16#51, 16#001) -> <<"Qualcomm Oryon">>;
 decode_arm_part(16#c0, 16#ac3) -> <<"AmpereOne">>;
 decode_arm_part(16#c0, 16#ac4) -> <<"AmpereOne-M">>;
 decode_arm_part(_, _) -> undefined.
+
+%% ---------------- RISC-V Vendor & Microarchitecture Decoders ----------------
+
+%% Verified against JEDEC JEP106 ((bank << 7) | offset) and Linux kernel
+%% arch/riscv/include/asm/vendorid_list.h + tools/perf/pmu-events/arch/riscv/mapfile.csv.
+-spec decode_riscv_mvendorid(non_neg_integer() | undefined) -> binary() | undefined.
+decode_riscv_mvendorid(16#029) -> <<"Microchip">>;
+decode_riscv_mvendorid(16#127) -> <<"MIPS">>;
+decode_riscv_mvendorid(16#31e) -> <<"Andes">>;
+decode_riscv_mvendorid(16#489) -> <<"SiFive">>;
+decode_riscv_mvendorid(16#4b5) -> <<"Canaan">>;
+decode_riscv_mvendorid(16#5b7) -> <<"T-Head">>;
+decode_riscv_mvendorid(16#602) -> <<"OpenHW Group">>;
+decode_riscv_mvendorid(16#61f) -> <<"Ventana">>;
+decode_riscv_mvendorid(16#62c) -> <<"ESWIN">>;
+decode_riscv_mvendorid(16#67e) -> <<"StarFive">>;
+decode_riscv_mvendorid(16#6cf) -> <<"Rivos">>;
+decode_riscv_mvendorid(16#710) -> <<"SpacemiT">>;
+decode_riscv_mvendorid(16#7a1) -> <<"Tenstorrent">>;
+decode_riscv_mvendorid(16#804) -> <<"Tenstorrent">>;
+decode_riscv_mvendorid(16#8e0) -> <<"SOPHGO">>;
+decode_riscv_mvendorid(_) -> undefined.
+
+decode_riscv_vendor_from_uarch(Uarch) when is_binary(Uarch), byte_size(Uarch) > 0 ->
+    case binary:split(Uarch, <<",">>) of
+        [Prefix, _Rest] when byte_size(Prefix) > 0 ->
+            case string:lowercase(string:trim(binary_to_list(Prefix))) of
+                "" -> undefined;
+                "riscv" -> undefined;
+                "sifive" -> <<"SiFive">>;
+                "thead" -> <<"T-Head">>;
+                "t-head" -> <<"T-Head">>;
+                "xuantie" -> <<"T-Head">>;
+                "spacemit" -> <<"SpacemiT">>;
+                "andes" -> <<"Andes">>;
+                "andestech" -> <<"Andes">>;
+                "starfive" -> <<"StarFive">>;
+                "ventana" -> <<"Ventana">>;
+                "rivos" -> <<"Rivos">>;
+                "mips" -> <<"MIPS">>;
+                "microchip" -> <<"Microchip">>;
+                "canaan" -> <<"Canaan">>;
+                "eswin" -> <<"ESWIN">>;
+                "tenstorrent" -> <<"Tenstorrent">>;
+                "sophgo" -> <<"SOPHGO">>;
+                "openhwgroup" -> <<"OpenHW Group">>;
+                "xiangshan" -> <<"XiangShan">>;
+                [C | Tail] when C >= $a, C =< $z ->
+                    list_to_binary([C - 32 | Tail]);
+                Other ->
+                    list_to_binary(Other)
+            end;
+        _ ->
+            undefined
+    end;
+decode_riscv_vendor_from_uarch(_) ->
+    undefined.
+
+-spec decode_riscv_microarch(binary() | undefined, non_neg_integer() | undefined, non_neg_integer() | undefined) ->
+    binary() | undefined.
+decode_riscv_microarch(Uarch, MvendorId, MarchId) ->
+    case decode_riscv_uarch(Uarch) of
+        undefined -> decode_riscv_marchid(MvendorId, MarchId);
+        Name -> Name
+    end.
+
+decode_riscv_uarch(Uarch) when is_binary(Uarch), byte_size(Uarch) > 0 ->
+    Trimmed = string:trim(binary_to_list(Uarch)),
+    case string:lowercase(Trimmed) of
+        "" -> undefined;
+        "riscv" -> undefined;
+        "sifive,u74-mc" -> <<"SiFive U74-MC">>;
+        "sifive,u74" -> <<"SiFive U74">>;
+        "sifive,u54-mc" -> <<"SiFive U54-MC">>;
+        "sifive,u54" -> <<"SiFive U54">>;
+        "sifive,s7" -> <<"SiFive S7">>;
+        "sifive,s76" -> <<"SiFive S76">>;
+        "sifive,p550" -> <<"SiFive P550">>;
+        "sifive,p650" -> <<"SiFive P650">>;
+        "sifive,p670" -> <<"SiFive P670">>;
+        "sifive,p870" -> <<"SiFive P870">>;
+        "sifive,x280" -> <<"SiFive X280">>;
+        "spacemit,x60" -> <<"SpacemiT X60">>;
+        "spacemit,x100" -> <<"SpacemiT X100">>;
+        "thead,c906" -> <<"T-Head C906">>;
+        "thead,c908" -> <<"T-Head C908">>;
+        "thead,c910" -> <<"T-Head C910">>;
+        "thead,c920" -> <<"T-Head C920">>;
+        "xuantie,c906" -> <<"T-Head C906">>;
+        "xuantie,c908" -> <<"T-Head C908">>;
+        "xuantie,c910" -> <<"T-Head C910">>;
+        "xuantie,c920" -> <<"T-Head C920">>;
+        "starfive,dubhe-80" -> <<"StarFive Dubhe-80">>;
+        "starfive,dubhe-90" -> <<"StarFive Dubhe-90">>;
+        "andestech,ax45" -> <<"Andes AX45">>;
+        "andes,ax45" -> <<"Andes AX45">>;
+        "andestech,ax45mp" -> <<"Andes AX45MP">>;
+        "andes,ax45mp" -> <<"Andes AX45MP">>;
+        "ventana,veyron-v1" -> <<"Ventana Veyron-V1">>;
+        "tenstorrent,ascalon" -> <<"Tenstorrent Ascalon">>;
+        "xiangshan,nanhu" -> <<"XiangShan Nanhu">>;
+        "xiangshan,kunminghu" -> <<"XiangShan Kunminghu">>;
+        _ -> list_to_binary(Trimmed)
+    end;
+decode_riscv_uarch(_) ->
+    undefined.
+
+decode_riscv_marchid(16#489, 16#8000000000000007) -> <<"SiFive 7-Series">>;
+decode_riscv_marchid(16#489, 16#80000007) -> <<"SiFive 7-Series">>;
+decode_riscv_marchid(16#489, 16#8000000000000008) -> <<"SiFive P550">>;
+decode_riscv_marchid(16#489, 16#80000008) -> <<"SiFive P550">>;
+decode_riscv_marchid(16#710, 16#8000000058000001) -> <<"SpacemiT X60">>;
+decode_riscv_marchid(16#31e, 16#8000000000008a45) -> <<"Andes AX45">>;
+decode_riscv_marchid(16#67e, 16#80000000db000080) -> <<"StarFive Dubhe-80">>;
+decode_riscv_marchid(16#67e, 16#80000000db000090) -> <<"StarFive Dubhe-90">>;
+decode_riscv_marchid(16#602, 16#3) -> <<"OpenHW CVA6">>;
+decode_riscv_marchid(_, _) -> undefined.
 
 %% ---------------- Size & Generic Helpers ----------------
 
@@ -2331,5 +2621,11 @@ parse_opt_hex(Bin) ->
     case string:trim(binary_to_list(Bin)) of
         "0x" ++ H -> try list_to_integer(H, 16) catch _:_ -> undefined end;
         "0X" ++ H -> try list_to_integer(H, 16) catch _:_ -> undefined end;
+        _ -> undefined
+    end.
+
+parse_opt_pos_hex(Bin) ->
+    case parse_opt_hex(Bin) of
+        V when is_integer(V), V > 0 -> V;
         _ -> undefined
     end.

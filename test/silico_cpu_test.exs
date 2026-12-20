@@ -181,4 +181,115 @@ defmodule Silico.CPUTest do
       assert nif_topo.isa.features == pure_topo.isa.features
     end
   end
+
+  test "normalizes RISC-V vendor, brand, microarch, heterogeneous tiers, and auxv/hwprobe fallbacks" do
+    proc_cpuinfo = """
+    processor\t: 0
+    hart\t\t: 2
+    isa\t\t: rv64imafdc_zicntr_zicsr_zifencei_zihpm_zaamo_zalrsc_zca_zcd_zba_zbb
+    mmu\t\t: sv39
+    uarch\t\t: sifive,u74-mc
+    mvendorid\t: 0x489
+    marchid\t\t: 0x8000000000000007
+    mimpid\t\t: 0x4210427
+    hart isa\t: rv64imafdc_zicntr_zicsr_zifencei_zihpm_zaamo_zalrsc_zca_zcd_zba_zbb
+
+    processor\t: 1
+    hart\t\t: 1
+    isa\t\t: rv64imafdc_zicntr_zicsr_zifencei_zihpm_zaamo_zalrsc_zca_zcd_zba_zbb
+    mmu\t\t: sv39
+    uarch\t\t: sifive,u74-mc
+    mvendorid\t: 0x489
+    marchid\t\t: 0x8000000000000007
+    mimpid\t\t: 0x4210427
+    hart isa\t: rv64imafdc_zicntr_zicsr_zifencei_zihpm_zaamo_zalrsc_zca_zcd_zba_zbb
+    """
+
+    vf2_raw = %{
+      os: :linux,
+      arch: :riscv64,
+      endian: :little,
+      ptr_bits: 64,
+      page_size: 4096,
+      cache_line_size: 64,
+      dt_model: "StarFive VisionFive 2 v1.3B\0",
+      proc_cpuinfo: proc_cpuinfo,
+      linux_cpus: [
+        %{
+          id: 0,
+          online: true,
+          schedulable: true,
+          package_id: 0,
+          die_id: 0,
+          cluster_id: 0,
+          core_id: 2,
+          thread_siblings: [0],
+          capacity: 1024,
+          min_freq_khz: 375_000,
+          max_freq_khz: 1_500_000,
+          related_cpus: [0, 1],
+          caches: [
+            %{level: 1, type: "Instruction", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [0]},
+            %{level: 1, type: "Data", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [0]},
+            %{level: 2, type: "Unified", size_str: "2048K", line_size_bytes: 64, shared_cpu_ids: [0, 1]}
+          ]
+        },
+        %{
+          id: 1,
+          online: true,
+          schedulable: true,
+          package_id: 0,
+          die_id: 0,
+          cluster_id: 0,
+          core_id: 1,
+          thread_siblings: [1],
+          capacity: 1024,
+          min_freq_khz: 375_000,
+          max_freq_khz: 1_500_000,
+          related_cpus: [0, 1],
+          caches: [
+            %{level: 1, type: "Instruction", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [1]},
+            %{level: 1, type: "Data", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [1]},
+            %{level: 2, type: "Unified", size_str: "2048K", line_size_bytes: 64, shared_cpu_ids: [0, 1]}
+          ]
+        }
+      ],
+      affinity_cpu_ids: [0, 1]
+    }
+
+    topo = :silico_cpu.normalize_raw(vf2_raw, :pure_erlang) |> CPU.from_erlang()
+    assert topo.host.vendor == "SiFive"
+    assert topo.host.brand == "StarFive VisionFive 2 v1.3B"
+    assert topo.memory.cache_line_size == 64
+    assert topo.isa.profile == "rva20u64"
+    assert [%PerfLevel{microarch: "SiFive U74-MC", role: :homogeneous}] = topo.perf_levels
+    assert Enum.all?(topo.cpus, fn cpu -> cpu.microarch == "SiFive U74-MC" end)
+
+    hwprobe_fallback =
+      :silico_cpu.normalize_raw(
+        %{
+          os: :linux,
+          arch: :riscv64,
+          endian: :little,
+          ptr_bits: 64,
+          page_size: 4096,
+          cache_line_size: 64,
+          linux_hwcap: 0x112D,
+          riscv_mvendorid: 0x489,
+          riscv_marchid: 0x8000000000000007,
+          riscv_hwprobe_features: ["rvi", "rvm", "rva", "rvf", "rvd", "rvc", "zba", "zbb"],
+          linux_cpus: [
+            %{id: 0, online: true, schedulable: true, package_id: 0, die_id: 0, core_id: 0, caches: []}
+          ]
+        },
+        :nif
+      )
+      |> CPU.from_erlang()
+
+    assert hwprobe_fallback.host.vendor == "SiFive"
+    assert hwprobe_fallback.host.brand == "SiFive 7-Series"
+    assert hwprobe_fallback.isa.profile == "rva20u64"
+    assert CPU.has_feature?(hwprobe_fallback, :zba)
+    assert CPU.has_feature?(hwprobe_fallback, :zbb)
+  end
 end

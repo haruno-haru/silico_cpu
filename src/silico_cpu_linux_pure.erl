@@ -1,6 +1,6 @@
 -module(silico_cpu_linux_pure).
 
--export([probe_raw/0, parse_cpulist/1, parse_auxv/3, parse_cgroup_v1_cpu_path/1]).
+-export([probe_raw/0, parse_cpulist/1, parse_auxv/3, apply_auxv/3, parse_cgroup_v1_cpu_path/1]).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -44,7 +44,8 @@ do_probe(CpuIds) ->
     },
     Base0a = apply_auxv(Base0, Arch, Auxv),
     Base0b = probe_arm64_vector_lengths(Base0a, Arch),
-    Base1 = maybe_put_cpulist(Base0b, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
+    Base0c = maybe_put_dt_string(Base0b, dt_model, "/proc/device-tree/model"),
+    Base1 = maybe_put_cpulist(Base0c, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
     Base2 = maybe_put_cpulist(Base1, intel_atom_cpu_ids, "/sys/devices/cpu_atom/cpus"),
     Base3 = maybe_put_cpulist(Base2, intel_lowpower_cpu_ids, "/sys/devices/cpu_lowpower/cpus"),
     probe_cgroup(Base3).
@@ -428,6 +429,24 @@ maybe_put_trimmed_bin(Map, Key, Path) ->
         _ -> Map
     end.
 
+maybe_put_dt_string(Map, Key, Path) ->
+    case prim_file:read_file(Path) of
+        {ok, Bin} when byte_size(Bin) > 0 ->
+            First =
+                case binary:split(Bin, <<0>>) of
+                    [Head | _] -> Head;
+                    _ -> Bin
+                end,
+            Trimmed = string:trim(First),
+            case Trimmed of
+                <<>> -> Map;
+                B when is_binary(B), byte_size(B) > 0 -> Map#{Key => B};
+                _ -> Map
+            end;
+        _ ->
+            Map
+    end.
+
 read_pos_int_file(Path) ->
     case read_int_file(Path) of
         {ok, V} when V > 0 -> {ok, V};
@@ -496,9 +515,22 @@ handle_auxv_entry(16, Val, Rest, PtrBits, Endian, Acc) ->
     parse_auxv_loop(Rest, PtrBits, Endian, Acc#{hwcap => Val});
 handle_auxv_entry(26, Val, Rest, PtrBits, Endian, Acc) ->
     parse_auxv_loop(Rest, PtrBits, Endian, Acc#{hwcap2 => Val});
+handle_auxv_entry(40, Val, Rest, PtrBits, Endian, Acc) when Val > 0 ->
+    parse_auxv_loop(Rest, PtrBits, Endian, Acc#{l1i_cache_size => Val});
+handle_auxv_entry(41, Val, Rest, PtrBits, Endian, Acc) when Val > 0 ->
+    parse_auxv_loop(Rest, PtrBits, Endian, Acc#{l1i_cache_geometry => Val});
+handle_auxv_entry(42, Val, Rest, PtrBits, Endian, Acc) when Val > 0 ->
+    parse_auxv_loop(Rest, PtrBits, Endian, Acc#{l1d_cache_size => Val});
+handle_auxv_entry(43, Val, Rest, PtrBits, Endian, Acc) when Val > 0 ->
+    parse_auxv_loop(Rest, PtrBits, Endian, Acc#{l1d_cache_geometry => Val});
+handle_auxv_entry(44, Val, Rest, PtrBits, Endian, Acc) when Val > 0 ->
+    parse_auxv_loop(Rest, PtrBits, Endian, Acc#{l2_cache_size => Val});
+handle_auxv_entry(45, Val, Rest, PtrBits, Endian, Acc) when Val > 0 ->
+    parse_auxv_loop(Rest, PtrBits, Endian, Acc#{l2_cache_geometry => Val});
 handle_auxv_entry(_Type, _Val, Rest, PtrBits, Endian, Acc) ->
     parse_auxv_loop(Rest, PtrBits, Endian, Acc).
 
+-spec apply_auxv(map(), atom(), map()) -> map().
 apply_auxv(Base0, Arch, Auxv) ->
     Base1 =
         case maps:get(page_size, Auxv, undefined) of
@@ -516,6 +548,33 @@ apply_auxv(Base0, Arch, Auxv) ->
                 H2 when is_integer(H2) -> Base2#{linux_hwcap2 => H2};
                 _ -> Base2
             end;
+        R when R =:= riscv64; R =:= riscv32 ->
+            Base2 =
+                case maps:get(hwcap, Auxv, undefined) of
+                    H1 when is_integer(H1) -> Base1#{linux_hwcap => H1};
+                    _ -> Base1
+                end,
+            Base3 = maybe_put_auxv_cache_line(Base2, Auxv),
+            Base4 = maybe_put_auxv_pos(Base3, l1i_bytes, maps:get(l1i_cache_size, Auxv, undefined)),
+            Base5 = maybe_put_auxv_pos(Base4, l1d_bytes, maps:get(l1d_cache_size, Auxv, undefined)),
+            maybe_put_auxv_pos(Base5, l2_bytes, maps:get(l2_cache_size, Auxv, undefined));
         _ ->
             Base1
     end.
+
+maybe_put_auxv_cache_line(Map, Auxv) ->
+    Geoms = [
+        maps:get(l1d_cache_geometry, Auxv, 0),
+        maps:get(l1i_cache_geometry, Auxv, 0),
+        maps:get(l2_cache_geometry, Auxv, 0)
+    ],
+    Lines = [G band 16#ffff || G <- Geoms, is_integer(G), (G band 16#ffff) > 0],
+    case Lines of
+        [Line | _] -> Map#{cache_line_size => Line};
+        [] -> Map
+    end.
+
+maybe_put_auxv_pos(Map, Key, Val) when is_integer(Val), Val > 0 ->
+    Map#{Key => Val};
+maybe_put_auxv_pos(Map, _Key, _Val) ->
+    Map.
