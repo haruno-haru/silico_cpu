@@ -22,7 +22,7 @@ normalize(Raw, Method) when is_map(Raw) ->
     PtrBits = maps:get(ptr_bits, Raw, 64),
     ProcInfo = parse_proc_cpuinfo(maps:get(proc_cpuinfo, Raw, <<>>)),
     Memory = build_memory(Raw, Arch),
-    Isa = build_isa(Raw, ProcInfo, Arch),
+    Isa = build_isa(Raw, ProcInfo, Arch, Endian),
     {Topo, AffinityIds} = build_topology(Raw, ProcInfo, Os, Arch, Memory),
     Host = build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits),
     Affinity = build_affinity(Raw, Os, AffinityIds, Method),
@@ -280,9 +280,9 @@ find_first_cache_line([Cpu | Rest]) ->
 
 %% ---------------- ISA Normalization ----------------
 
-build_isa(Raw, ProcInfo, Arch) ->
+build_isa(Raw, ProcInfo, Arch, Endian) ->
     {StdFeats, VendorExts} = extract_isa_features(Raw, ProcInfo, Arch),
-    Profile = infer_isa_profile(Arch, StdFeats),
+    Profile = infer_isa_profile(Arch, Endian, StdFeats),
     Base0 = #{
         profile => Profile,
         features => StdFeats,
@@ -353,10 +353,18 @@ extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv3
                 HwcapFeats = decode_linux_riscv_hwcap(maps:get(linux_hwcap, Raw, 0)),
                 {lists:usort(HwprobeFeats ++ HwcapFeats), []};
             _ ->
-                Parsed = [parse_riscv_isa(S) || S <- IsaStrs],
+                Parsed = [parse_riscv_isa(S, Mmu) || {S, Mmu} <- IsaStrs],
                 StdLists = [S || {S, _} <- Parsed],
                 VendLists = [V || {_, V} <- Parsed],
-                {intersect_lists(StdLists), intersect_lists(VendLists)}
+                HwprobeSupm =
+                    case lists:any(
+                        fun(X) -> normalize_riscv_feat(X) =:= supm end,
+                        maps:get(riscv_hwprobe_features, Raw, [])
+                    ) of
+                        true -> [supm];
+                        false -> []
+                    end,
+                {intersect_lists(StdLists) ++ HwprobeSupm, intersect_lists(VendLists)}
         end,
     Std = gate_riscv_vector(lists:usort(Std0), Raw),
     VExt = lists:usort(Vend ++ maps:get(vendor_extensions, Raw, [])),
@@ -709,7 +717,7 @@ select_online_riscv_isas(Raw, ProcInfo) ->
                     [];
                 _ ->
                     OnlinePerCpuIsas = [
-                        Isa
+                        {Isa, maps:get(riscv_mmu, PInfo, undefined)}
                         || Id <- OnlineIds,
                            PInfo <- [maps:get(Id, PerCpu, #{})],
                            Isa <- [maps:get(riscv_isa, PInfo, undefined)],
@@ -731,8 +739,9 @@ gate_riscv_vector(Feats, Raw) ->
             %% Linux riscv_get_elf_hwcap() sets COMPAT_HWCAP_ISA_V (bit 21) at execve()
             %% only when full V is supported and allowed for the process. When bit 21 is
             %% clear (including hwcap = 0 or zve*-only cores where Linux exposes no
-            %% process-wide vector policy query), fail closed by stripping v1_0 and
-            %% zv*/zve* so cached snapshots never advertise trapping vector instructions.
+            %% process-wide vector policy query), fail closed by stripping standard
+            %% v1_0 and zv*/zve* features so cached snapshots never advertise trapping
+            %% standard RVV instructions (vendor extensions stay in vendor_extensions).
             case (Hwcap band (1 bsl 21)) =:= 0 of
                 true -> [F || F <- Feats, not is_riscv_vector_feat(F)];
                 false -> Feats
@@ -782,7 +791,7 @@ decode_linux_riscv_hwcap(_) ->
 
 normalize_riscv_feat(F) when is_atom(F) -> F;
 normalize_riscv_feat(Bin) when is_binary(Bin) ->
-    case string:lowercase(binary_to_list(Bin)) of
+    case binary_to_list(ascii_lowercase(Bin)) of
         "rvi" -> rvi;
         "rvm" -> rvm;
         "rva" -> rva;
@@ -798,6 +807,12 @@ normalize_riscv_feat(Bin) when is_binary(Bin) ->
 normalize_riscv_feat(_) ->
     undefined.
 
+%% Upstream Linux arch/riscv/include/asm/hwcap.h aliases RISCV_ISA_EXT_SUPM to
+%% ssnpm on S-mode Linux (cpufeature.c / /proc/cpuinfo prints _ssnpm, never _supm;
+%% smnpm only aliases SUPM under CONFIG_RISCV_M_MODE / mmu: none and is handled
+%% conditionally in parse_riscv_isa/2). Runtime pointer masking also depends on
+%% CONFIG_RISCV_ISA_SUPM in the kernel (reported directly via hwprobe supm).
+normalize_riscv_multi_ext("ssnpm") -> supm;
 normalize_riscv_multi_ext("supm") -> supm;
 normalize_riscv_multi_ext("za64rs") -> za64rs;
 normalize_riscv_multi_ext("zaamo") -> zaamo;
@@ -880,21 +895,21 @@ normalize_riscv_multi_ext("zvksh") -> zvksh;
 normalize_riscv_multi_ext("zvkt") -> zvkt;
 normalize_riscv_multi_ext(_) -> undefined.
 
-parse_riscv_isa(<<>>) ->
+parse_riscv_isa(<<>>, _Mmu) ->
     {[], []};
-parse_riscv_isa(Bin) ->
-    Lower = string:lowercase(binary_to_list(Bin)),
-    Rest =
-        case Lower of
-            "rv64" ++ R -> R;
-            "rv32" ++ R -> R;
+parse_riscv_isa(Bin, Mmu) when is_binary(Bin) ->
+    LowerBin = ascii_lowercase(Bin),
+    RestBin =
+        case LowerBin of
+            <<"rv64", R/binary>> -> R;
+            <<"rv32", R/binary>> -> R;
             R -> R
         end,
-    Tokens = string:tokens(Rest, "_"),
-    {BaseChars, MultiExt} =
+    Tokens = binary:split(RestBin, <<"_">>, [global, trim_all]),
+    {BaseBin, MultiExt} =
         case Tokens of
             [First | More] -> {First, More};
-            [] -> {"", []}
+            [] -> {<<>>, []}
         end,
     BaseStd = lists:flatmap(
         fun(C) ->
@@ -911,18 +926,30 @@ parse_riscv_isa(Bin) ->
                 _ -> []
             end
         end,
-        BaseChars
+        binary_to_list(BaseBin)
     ),
     {StdMore, VendMore} = lists:foldl(
-        fun(Tok, {SAcc, VAcc}) ->
-            case Tok of
-                "xtheadvector" -> {SAcc, [<<"thead.vector071">> | VAcc]};
-                "xthead" ++ _ -> {SAcc, [list_to_binary("thead." ++ Tok) | VAcc]};
-                "xsmt" ++ _ -> {SAcc, [list_to_binary("spacemit." ++ Tok) | VAcc]};
-                "xsfv" ++ _ -> {SAcc, [list_to_binary("sifive." ++ Tok) | VAcc]};
-                "x" ++ _ -> {SAcc, [list_to_binary(Tok) | VAcc]};
+        fun(TokBin, {SAcc, VAcc}) ->
+            case TokBin of
+                <<"x", _/binary>> ->
+                    case sanitize_utf8_bin(TokBin) of
+                        undefined ->
+                            {SAcc, VAcc};
+                        CleanTok ->
+                            Vend =
+                                case CleanTok of
+                                    <<"xtheadvector">> -> <<"thead.vector071">>;
+                                    <<"xthead", _/binary>> -> <<"thead.", CleanTok/binary>>;
+                                    <<"xsmt", _/binary>> -> <<"spacemit.", CleanTok/binary>>;
+                                    <<"xsfv", _/binary>> -> <<"sifive.", CleanTok/binary>>;
+                                    _ -> CleanTok
+                                end,
+                            {SAcc, [Vend | VAcc]}
+                    end;
+                <<"smnpm">> when Mmu =:= <<"none">> ->
+                    {[supm | SAcc], VAcc};
                 _ ->
-                    case normalize_riscv_multi_ext(Tok) of
+                    case normalize_riscv_multi_ext(binary_to_list(TokBin)) of
                         undefined -> {SAcc, VAcc};
                         Feat -> {[Feat | SAcc], VAcc}
                     end
@@ -933,7 +960,7 @@ parse_riscv_isa(Bin) ->
     ),
     {BaseStd ++ StdMore, VendMore}.
 
-infer_isa_profile(aarch64, Feats) ->
+infer_isa_profile(aarch64, _Endian, Feats) ->
     %% Cumulative checks ordered highest-first so SVE2+SME2 CPUs resolve to armv9.2-a.
     match_feature_rules(Feats, [
         {[neon, lse, fp16, dotprod, bf16, i8mm, sme2], <<"armv9.2-a">>},
@@ -943,7 +970,7 @@ infer_isa_profile(aarch64, Feats) ->
         {[neon, lse, fp16], <<"armv8.2-a">>},
         {[neon], <<"armv8.0-a">>}
     ]);
-infer_isa_profile(x86_64, Feats) ->
+infer_isa_profile(x86_64, _Endian, Feats) ->
     %% Cumulative x86-64 psABI levels.
     V1 = [sse, sse2],
     V2 = V1 ++ [cx16, lahf_lm, popcnt, sse3, ssse3, sse4_1, sse4_2],
@@ -955,8 +982,8 @@ infer_isa_profile(x86_64, Feats) ->
         {V2, <<"x86-64-v2">>},
         {V1, <<"x86-64">>}
     ]);
-infer_isa_profile(riscv64, Feats) ->
-    %% Cumulative RV64U profiles (zicsr is implied by rvf and omitted by Linux hwprobe).
+infer_isa_profile(riscv64, little, Feats) ->
+    %% Cumulative little-endian RV64U profiles (zicsr is implied by rvf and omitted by Linux hwprobe).
     Rva20 = [rvi, rvm, rva, rvf, rvd, rvc],
     Rva22 = Rva20 ++ [
         zba, zbb, zbs, zicntr, zihpm, zihintpause, zicbom, zicbop, zicboz,
@@ -970,7 +997,7 @@ infer_isa_profile(riscv64, Feats) ->
         {Rva22, <<"rva22u64">>},
         {Rva20, <<"rva20u64">>}
     ]);
-infer_isa_profile(_, _) ->
+infer_isa_profile(_, _, _) ->
     undefined.
 
 match_feature_rules(_Feats, []) ->
@@ -2497,9 +2524,16 @@ parse_proc_cpuinfo(Bin) ->
             HartIsa = maps:get(<<"hart isa">>, KV, undefined),
             GlobalIsa = maps:get(<<"isa">>, KV, undefined),
             EffIsa = first_bin(HartIsa, GlobalIsa),
+            RiscvMmu =
+                case maps:get(<<"mmu">>, KV, undefined) of
+                    MmuBin when is_binary(MmuBin), byte_size(MmuBin) > 0 ->
+                        ascii_lowercase(MmuBin);
+                    _ ->
+                        undefined
+                end,
             Riscv1 =
                 case EffIsa of
-                    RBin when is_binary(RBin), byte_size(RBin) > 0 -> [RBin | RAcc];
+                    RBin when is_binary(RBin), byte_size(RBin) > 0 -> [{RBin, RiscvMmu} | RAcc];
                     _ -> RAcc
                 end,
             Uarch = empty_to_undef(maps:get(<<"uarch">>, KV, undefined)),
@@ -2538,7 +2572,8 @@ parse_proc_cpuinfo(Bin) ->
                             end,
                         Info1 = maps:merge(Info0, HartInfo),
                         Info2 = maybe_put_def(Info1, riscv_isa, EffIsa),
-                        PAcc#{Id => Info2};
+                        Info3 = maybe_put_def(Info2, riscv_mmu, RiscvMmu),
+                        PAcc#{Id => Info3};
                     _ ->
                         PAcc
                 end,

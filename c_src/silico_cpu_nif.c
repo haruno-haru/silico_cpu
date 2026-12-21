@@ -860,7 +860,10 @@ static int read_file_str(const char *path, char *buf, size_t cap) {
 
 static int read_file_dt_str(const char *path, char *buf, size_t cap) {
     if (!path || !buf || cap == 0) return 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return 0;
     size_t n = 0;
     size_t max_read = cap - 1;

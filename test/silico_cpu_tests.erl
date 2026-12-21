@@ -788,11 +788,11 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
     ?assertNot(lists:member(v1_0, maps:get(features, IsaT))),
     ?assert(lists:member(<<"thead.vector071">>, maps:get(vendor_extensions, IsaT))),
 
-    %% Hart 0 has full RVA23U64, hart 1 has full RVA22U64 (lacks V and RVA23 additions) ->
-    %% cross-hart intersection drops v1_0 and downgrades cleanly to rva22u64.
+    %% Hart 0 has full RVA23U64 (with Linux /proc/cpuinfo _ssnpm), hart 1 has full RVA22U64
+    %% (lacks V and RVA23 additions) -> cross-hart intersection drops v1_0 and downgrades to rva22u64.
     Rva22Ext = "zba_zbb_zbs_zicntr_zihpm_zihintpause_zicbom_zicbop_zicboz_zfhmin_zkt_"
                "za64rs_zic64b_ziccamoa_ziccif_zicclsm_ziccrse",
-    Rva23Ext = Rva22Ext ++ "_zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_supm",
+    Rva23Ext = Rva22Ext ++ "_zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_ssnpm",
     RawAsym = #{
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         proc_cpuinfo => iolist_to_binary([
@@ -815,6 +815,7 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
     },
     IsaR = maps:get(isa, silico_cpu:normalize_raw(RawRva23, pure_erlang)),
     ?assert(lists:member(v1_0, maps:get(features, IsaR))),
+    ?assert(lists:member(supm, maps:get(features, IsaR))),
     ?assertEqual(<<"rva23u64">>, maps:get(profile, IsaR)),
 
     %% Partial extension sets must never overstate RVA22U64 or RVA23U64 conformance.
@@ -829,7 +830,7 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdcv_zba_zbb_zbs_zicntr_zihpm_zihintpause_"
                           "zicbom_zicboz_zfhmin_zkt_za64rs_zic64b_ziccamoa_ziccif_zicclsm_ziccrse_"
-                          "zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_supm\n">>,
+                          "zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_ssnpm\n">>,
         beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
     }, pure_erlang)),
     ?assertEqual(<<"rva20u64">>, maps:get(profile, IsaMissingZicbop)),
@@ -838,7 +839,7 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         proc_cpuinfo => iolist_to_binary([
             "processor\t: 0\nisa\t\t: rv64imafdcv_", Rva22Ext,
-            "_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_supm\n"
+            "_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_ssnpm\n"
         ]),
         beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
     }, pure_erlang)),
@@ -993,7 +994,7 @@ isa_extended_arm64_hwcap_and_darwin_test() ->
 isa_extended_riscv_and_rv32_test() ->
     BaseCpu = [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}],
     Rv64Isa =
-        <<"processor\t: 0\nisa\t\t: rv64imafdcvbh_supm_za64rs_zaamo_zabha_zacas_zalasr_zalrsc_zawrs_"
+        <<"processor\t: 0\nisa\t\t: rv64imafdcvbh_ssnpm_za64rs_zaamo_zabha_zacas_zalasr_zalrsc_zawrs_"
           "zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zca_zcb_zcd_zcmop_zfa_zfbfmin_zfh_zfhmin_"
           "zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_"
           "zihintntl_zihintpause_zihpm_zimop_"
@@ -1008,7 +1009,7 @@ isa_extended_riscv_and_rv32_test() ->
     ?assertEqual(<<"rva23u64">>, maps:get(profile, Isa64)),
     lists:foreach(
         fun(F) -> ?assert(lists:member(F, Feats64)) end,
-        [rvb, rvh, v1_0, za64rs, zaamo, zabha, zacas, zalasr, zalrsc, zawrs,
+        [rvb, rvh, supm, v1_0, za64rs, zaamo, zabha, zacas, zalasr, zalrsc, zawrs,
          zba, zbb, zbc, zbkb, zbkc, zbkx, zbs, zca, zcb, zcd, zcmop, zfa, zfbfmin, zfh, zfhmin,
          zic64b, zicbom, zicbop, zicboz, zicntr, zicond, zicsr, zifencei, zihintntl, zihintpause,
          zihpm, zimop, zk, zkn, zknd, zkne, zknh, zkr, zks, zksed, zksh, zkt, ztso,
@@ -1448,12 +1449,14 @@ linux_riscv_offline_hwprobe_and_incomplete_cpuinfo_test() ->
 
 linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     %% 1. RVV disabled for process (AT_HWCAP bit 21 = 0): fail closed and strip v1_0 and zv*/zve*.
-    ProcRvv = <<
-        "processor\t: 0\n"
-        "isa\t\t: rv64imafdcv_zba_zbb_zbs_zicbom_zicbop_zicboz_zicntr_zihpm_zihintpause_zfhmin_zkt_"
+    %%    Realistic Linux /proc/cpuinfo prints _ssnpm (never _supm) on S-mode kernels.
+    Rva23BaseIsa =
+        "rv64imafdcv_zba_zbb_zbs_zicbom_zicbop_zicboz_zicntr_zihpm_zihintpause_zfhmin_zkt_"
         "za64rs_zic64b_ziccamoa_ziccif_zicclsm_ziccrse_zicond_zvbb_zve64d_zvfhmin_zvkt_"
-        "zfa_zcb_zihintntl_zimop_zcmop_zawrs_supm\n"
-    >>,
+        "zfa_zcb_zihintntl_zimop_zcmop_zawrs",
+    ProcRvv = iolist_to_binary([
+        "processor\t: 0\nmmu\t\t: sv48\nisa\t\t: ", Rva23BaseIsa, "_ssnpm\n"
+    ]),
     Cpu0 = [#{id => 0, online => true, schedulable => true, caches => []}],
     TopoProcDisabled = silico_cpu:normalize_raw(#{
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
@@ -1505,19 +1508,84 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assertNot(silico_cpu:has_feature(TopoEmptyAuxv, zvbb)),
     ?assertEqual(maps:remove(probe, TopoZeroHwcap), maps:remove(probe, TopoEmptyAuxv)),
 
-    %% 2. RVV enabled for process (AT_HWCAP bit 21 = 1) preserves v1_0 and zv*/zve* identically.
+    %% 2. RVV enabled for process (AT_HWCAP bit 21 = 1) preserves v1_0 and zv*/zve* identically,
+    %%    and realistic Linux _ssnpm resolves to supm + rva23u64 identically on NIF and pure_erlang.
     HwcapWithV = 16#112d bor (1 bsl 21),
-    TopoProcEnabled = silico_cpu:normalize_raw(#{
+    RawProcEnabled = #{
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         linux_hwcap => HwcapWithV,
         linux_cpus => Cpu0,
         proc_cpuinfo => ProcRvv
-    }, pure_erlang),
+    },
+    TopoProcEnabled = silico_cpu:normalize_raw(RawProcEnabled, pure_erlang),
+    TopoProcEnabledNif = silico_cpu:normalize_raw(
+        RawProcEnabled#{riscv_hwprobe_features => [<<"rvi">>, <<"v1_0">>, <<"supm">>]},
+        nif
+    ),
     ?assert(silico_cpu:has_feature(TopoProcEnabled, v1_0)),
     ?assert(silico_cpu:has_feature(TopoProcEnabled, zvbb)),
     ?assert(silico_cpu:has_feature(TopoProcEnabled, zve64d)),
     ?assert(silico_cpu:has_feature(TopoProcEnabled, zvfhmin)),
+    ?assert(silico_cpu:has_feature(TopoProcEnabled, supm)),
     ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoProcEnabled))),
+    ?assertEqual(maps:remove(probe, TopoProcEnabled), maps:remove(probe, TopoProcEnabledNif)),
+
+    %% S-mode _smnpm (mmu: sv48 or missing mmu) controls S-mode pointer masking and must NOT
+    %% falsely grant supm / rva23u64; M-mode _smnpm (mmu: none) or hwprobe supm DOES grant supm.
+    ProcSmnpmSmode = iolist_to_binary([
+        "processor\t: 0\nmmu\t\t: sv48\nisa\t\t: ", Rva23BaseIsa, "_smnpm\n"
+    ]),
+    TopoSmnpmSmodePure = silico_cpu:normalize_raw(
+        RawProcEnabled#{proc_cpuinfo => ProcSmnpmSmode},
+        pure_erlang
+    ),
+    TopoSmnpmSmodeNif = silico_cpu:normalize_raw(
+        RawProcEnabled#{proc_cpuinfo => ProcSmnpmSmode, riscv_hwprobe_features => [<<"rvi">>, <<"v1_0">>]},
+        nif
+    ),
+    ?assertNot(silico_cpu:has_feature(TopoSmnpmSmodePure, supm)),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoSmnpmSmodePure))),
+    ?assertEqual(maps:remove(probe, TopoSmnpmSmodePure), maps:remove(probe, TopoSmnpmSmodeNif)),
+
+    ProcSmnpmNoMmu = iolist_to_binary([
+        "processor\t: 0\nisa\t\t: ", Rva23BaseIsa, "_smnpm\n"
+    ]),
+    TopoSmnpmNoMmu = silico_cpu:normalize_raw(
+        RawProcEnabled#{proc_cpuinfo => ProcSmnpmNoMmu},
+        pure_erlang
+    ),
+    ?assertNot(silico_cpu:has_feature(TopoSmnpmNoMmu, supm)),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoSmnpmNoMmu))),
+
+    TopoSmnpmHwprobeSupm = silico_cpu:normalize_raw(
+        RawProcEnabled#{proc_cpuinfo => ProcSmnpmNoMmu, riscv_hwprobe_features => [<<"supm">>]},
+        nif
+    ),
+    ?assert(silico_cpu:has_feature(TopoSmnpmHwprobeSupm, supm)),
+    ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoSmnpmHwprobeSupm))),
+
+    ProcSmnpmMmode = iolist_to_binary([
+        "processor\t: 0\nmmu\t\t: none\nisa\t\t: ", Rva23BaseIsa, "_smnpm\n"
+    ]),
+    TopoSmnpmMmodePure = silico_cpu:normalize_raw(
+        RawProcEnabled#{proc_cpuinfo => ProcSmnpmMmode},
+        pure_erlang
+    ),
+    TopoSmnpmMmodeNif = silico_cpu:normalize_raw(
+        RawProcEnabled#{proc_cpuinfo => ProcSmnpmMmode, riscv_hwprobe_features => [<<"supm">>]},
+        nif
+    ),
+    ?assert(silico_cpu:has_feature(TopoSmnpmMmodePure, supm)),
+    ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoSmnpmMmodePure))),
+    ?assertEqual(maps:remove(probe, TopoSmnpmMmodePure), maps:remove(probe, TopoSmnpmMmodeNif)),
+
+    %% Big-endian riscv64 must never receive little-endian RVA20U64/RVA22U64/RVA23U64 profiles.
+    TopoBigRva23 = silico_cpu:normalize_raw(RawProcEnabled#{endian => big}, pure_erlang),
+    TopoBigRva22 = silico_cpu:normalize_raw(RawProcEnabled#{endian => big, linux_hwcap => 0}, pure_erlang),
+    ?assert(silico_cpu:has_feature(TopoBigRva23, supm)),
+    ?assert(silico_cpu:has_feature(TopoBigRva23, v1_0)),
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoBigRva23))),
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoBigRva22))),
 
     %% Synthetic fixtures omitting linux_hwcap keep parsed ISA features.
     TopoNoHwcap = silico_cpu:normalize_raw(#{
@@ -1574,11 +1642,16 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
 
     %% 4. All 9 newly added Linux hwprobe.h UAPI extensions decode via both /proc/cpuinfo and hwprobe.
     NewNine = [supm, zclsd, ziccamoa, ziccif, zicclsm, ziccrse, zicfilp, zicfiss, zilsd],
-    ProcNewNine = <<"processor\t: 0\nisa\t\t: rv32imafdc_supm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>,
+    ProcNewNine = <<"processor\t: 0\nisa\t\t: rv32imafdc_ssnpm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>,
     TopoNewProc = silico_cpu:normalize_raw(#{
         os => linux, arch => riscv32, endian => little, ptr_bits => 32,
         linux_cpus => Cpu0,
         proc_cpuinfo => ProcNewNine
+    }, pure_erlang),
+    TopoNewProcSupm = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv32, endian => little, ptr_bits => 32,
+        linux_cpus => Cpu0,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv32imafdc_supm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>
     }, pure_erlang),
     TopoNewHwprobe = silico_cpu:normalize_raw(#{
         os => linux, arch => riscv32, endian => little, ptr_bits => 32,
@@ -1590,6 +1663,7 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
         ]
     }, nif),
     ?assertEqual(maps:get(features, maps:get(isa, TopoNewProc)), maps:get(features, maps:get(isa, TopoNewHwprobe))),
+    ?assertEqual(maps:get(features, maps:get(isa, TopoNewProc)), maps:get(features, maps:get(isa, TopoNewProcSupm))),
     lists:foreach(fun(F) -> ?assert(silico_cpu:has_feature(TopoNewProc, F)) end, NewNine).
 
 linux_riscv_marchid_hart_pairing_dt_hex_and_cache_edge_cases_test() ->
@@ -1766,6 +1840,50 @@ linux_riscv_marchid_hart_pairing_dt_hex_and_cache_edge_cases_test() ->
     ?assertEqual(<<"Acme">>, maps:get(vendor, maps:get(host, TopoUtf8Uarch))),
     ?assertEqual(ValidUtf8Uarch, maps:get(brand, maps:get(host, TopoUtf8Uarch))),
 
+    %% Malformed and multi-byte UTF-8 x* vendor extensions in isa and hart isa stay JSON-safe.
+    TopoBadVendorHartIsa = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+        proc_cpuinfo => <<
+            "processor\t: 0\n"
+            "isa\t\t: rv64i\n"
+            "hart isa\t: rv64i_x", 16#FF, "_xthead", 16#FF, "_xsmt", 16#FF,
+            "_xsfv", 16#FF, "_x", 16#C3, "_xcustom\n"
+        >>
+    }, pure_erlang),
+    ?assertEqual([<<"xcustom">>], maps:get(vendor_extensions, maps:get(isa, TopoBadVendorHartIsa))),
+
+    TopoBadVendorIsa = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64i_x", 16#FF, "\n">>
+    }, pure_erlang),
+    ?assertEqual([], maps:get(vendor_extensions, maps:get(isa, TopoBadVendorIsa))),
+
+    TopoUtf8VendorHartIsa = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+        proc_cpuinfo => <<
+            "processor\t: 0\n"
+            "isa\t\t: rv64i\n"
+            "hart isa\t: rv64i_x", 16#C3, 16#A9, "_XTHEAD", 16#C3, 16#A9, "\n"
+        >>
+    }, pure_erlang),
+    ?assertEqual(
+        [<<"thead.xthead", 16#C3, 16#A9>>, <<"x", 16#C3, 16#A9>>],
+        maps:get(vendor_extensions, maps:get(isa, TopoUtf8VendorHartIsa))
+    ),
+
+    TopoUtf8VendorIsa = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => [#{id => 0, online => true, schedulable => true, caches => []}],
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64i_x", 16#C3, 16#A9, "\n">>
+    }, pure_erlang),
+    ?assertEqual(
+        [<<"x", 16#C3, 16#A9>>],
+        maps:get(vendor_extensions, maps:get(isa, TopoUtf8VendorIsa))
+    ),
+
     %% Bounded read_file_prefix/2 caps reads at 255 bytes (matching C read_file_dt_str) and rejects directories.
     TmpDtPath = filename:join(tmp_base_dir(), "silico_dt_prefix_" ++ integer_to_list(erlang:unique_integer([positive]))),
     try
@@ -1787,7 +1905,11 @@ linux_riscv_marchid_hart_pairing_dt_hex_and_cache_edge_cases_test() ->
             ?assert(is_binary(iolist_to_binary(json:encode(TopoSplitUtf8Pure)))),
             ?assert(is_binary(iolist_to_binary(json:encode(TopoBadUarch)))),
             ?assert(is_binary(iolist_to_binary(json:encode(TopoBadUarchVendor)))),
-            ?assert(is_binary(iolist_to_binary(json:encode(TopoUtf8Uarch))));
+            ?assert(is_binary(iolist_to_binary(json:encode(TopoUtf8Uarch)))),
+            ?assert(is_binary(iolist_to_binary(json:encode(TopoBadVendorHartIsa)))),
+            ?assert(is_binary(iolist_to_binary(json:encode(TopoBadVendorIsa)))),
+            ?assert(is_binary(iolist_to_binary(json:encode(TopoUtf8VendorHartIsa)))),
+            ?assert(is_binary(iolist_to_binary(json:encode(TopoUtf8VendorIsa))));
         _ ->
             ok
     end,
