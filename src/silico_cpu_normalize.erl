@@ -281,8 +281,12 @@ find_first_cache_line([Cpu | Rest]) ->
 %% ---------------- ISA Normalization ----------------
 
 build_isa(Raw, ProcInfo, Arch, Endian) ->
-    {StdFeats, VendorExts} = extract_isa_features(Raw, ProcInfo, Arch),
-    Profile = infer_isa_profile(Arch, Endian, StdFeats),
+    {StdFeats, VendorExts, AllowProfile} = extract_isa_features(Raw, ProcInfo, Arch),
+    Profile =
+        case AllowProfile of
+            true -> infer_isa_profile(Arch, Endian, StdFeats);
+            false -> undefined
+        end,
     Base0 = #{
         profile => Profile,
         features => StdFeats,
@@ -323,7 +327,7 @@ extract_isa_features(Raw, ProcInfo, aarch64) ->
     ProcFeats = [normalize_arm_feat(F) || F <- maps:get(common_features, ProcInfo, [])],
     All = lists:usort([F || F <- RawList ++ HwcapFeats ++ ProcFeats, F =/= undefined]),
     VExt = lists:usort(maps:get(vendor_extensions, Raw, [])),
-    {All, VExt};
+    {All, VExt, true};
 extract_isa_features(Raw, ProcInfo, x86_64) ->
     RawList = [F || F <- [normalize_x86_feat(X) || X <- maps:get(isa_features, Raw, [])], F =/= undefined],
     ProcFeats = [F || F <- [normalize_x86_feat(X) || X <- maps:get(common_features, ProcInfo, [])], F =/= undefined],
@@ -340,13 +344,18 @@ extract_isa_features(Raw, ProcInfo, x86_64) ->
                 lists:usort([F || F <- RawList, sets:is_element(F, ProcSet)])
         end,
     VExt = lists:usort(maps:get(vendor_extensions, Raw, [])),
-    {All, VExt};
+    {All, VExt, true};
 extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv32 ->
     IsaStrs = select_online_riscv_isas(Raw, ProcInfo),
     HwprobeList =
         case maps:get(riscv_hwprobe_features, Raw, []) of
-            L when is_list(L) -> L;
-            _ -> []
+            L when is_list(L) ->
+                case is_proper_list(L) of
+                    true -> L;
+                    false -> []
+                end;
+            _ ->
+                []
         end,
     HwprobeHasSupm = lists:any(
         fun(X) -> normalize_riscv_feat(X) =:= supm end,
@@ -357,17 +366,22 @@ extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv3
     AuthoritativeExt0 =
         maps:get(riscv_hwprobe_ima_ext_0, Raw, false) =:= true orelse
             (HwprobeList =/= [] andalso maps:get(riscv_hwprobe_ima_ext_0, Raw, undefined) =/= false),
-    {Std0, Vend} =
+    {Std0, Vend, AllowProfile} =
         case IsaStrs of
             [] ->
-                HwprobeFeats = lists:flatmap(
-                    fun(X) -> expand_riscv_feat(normalize_riscv_feat(X)) end,
-                    HwprobeList
+                HwprobeFeats = filter_riscv_arch_feats(
+                    Arch,
+                    lists:flatmap(
+                        fun(X) -> expand_riscv_feat(normalize_riscv_feat(X)) end,
+                        HwprobeList
+                    )
                 ),
                 HwcapFeats = decode_linux_riscv_hwcap(maps:get(linux_hwcap, Raw, 0)),
-                {lists:usort(HwprobeFeats ++ HwcapFeats), []};
+                %% Suppress profile inference when only AT_HWCAP single-letter bits
+                %% are available (AT_HWCAP cannot report mandatory Z* profile extensions).
+                {lists:usort(HwprobeFeats ++ HwcapFeats), [], HwprobeFeats =/= []};
             _ ->
-                Parsed = [parse_riscv_isa(S, Mmu) || {S, Mmu} <- IsaStrs],
+                Parsed = [parse_riscv_isa(S) || S <- IsaStrs],
                 StdLists = [S || {S, _} <- Parsed],
                 VendLists = [V || {_, V} <- Parsed],
                 CommonStd = intersect_lists(StdLists),
@@ -380,19 +394,33 @@ extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv3
                         {false, _} ->
                             CommonStd
                     end,
-                {StdWithSupm, intersect_lists(VendLists)}
+                {StdWithSupm, intersect_lists(VendLists), true}
         end,
-    %% Smnpm/Ssnpm/Supm (and Linux CONFIG_RISCV_ISA_SUPM) are RV64-only.
-    StdArch =
-        case Arch of
-            riscv64 -> Std0;
-            riscv32 -> [F || F <- Std0, F =/= supm]
-        end,
+    StdArch = filter_riscv_arch_feats(Arch, Std0),
     Std = gate_riscv_vector(lists:usort(StdArch), Raw),
     VExt = lists:usort(Vend ++ maps:get(vendor_extensions, Raw, [])),
-    {Std, VExt};
+    {Std, VExt, AllowProfile};
 extract_isa_features(Raw, _ProcInfo, _Other) ->
-    {[], lists:usort(maps:get(vendor_extensions, Raw, []))}.
+    {[], lists:usort(maps:get(vendor_extensions, Raw, [])), true}.
+
+is_proper_list([]) ->
+    true;
+is_proper_list([_ | T]) ->
+    is_proper_list(T);
+is_proper_list(_) ->
+    false.
+
+%% Smnpm/Ssnpm/Supm (and Linux CONFIG_RISCV_ISA_SUPM) are RV64-only;
+%% Zcf/Zilsd/Zclsd are RV32-only per ratified RISC-V specs and Linux cpufeature.c.
+filter_riscv_arch_feats(riscv64, Feats) ->
+    [F || F <- Feats, not is_riscv32_only_feat(F)];
+filter_riscv_arch_feats(riscv32, Feats) ->
+    [F || F <- Feats, F =/= supm].
+
+is_riscv32_only_feat(zcf) -> true;
+is_riscv32_only_feat(zilsd) -> true;
+is_riscv32_only_feat(zclsd) -> true;
+is_riscv32_only_feat(_) -> false.
 
 normalize_arm_feat(F) when is_atom(F) -> F;
 normalize_arm_feat(Bin) when is_binary(Bin) ->
@@ -739,7 +767,7 @@ select_online_riscv_isas(Raw, ProcInfo) ->
                     [];
                 _ ->
                     OnlinePerCpuIsas = [
-                        {Isa, maps:get(riscv_mmu, PInfo, undefined)}
+                        Isa
                         || Id <- OnlineIds,
                            PInfo <- [maps:get(Id, PerCpu, #{})],
                            Isa <- [maps:get(riscv_isa, PInfo, undefined)],
@@ -829,12 +857,11 @@ normalize_riscv_feat(Bin) when is_binary(Bin) ->
 normalize_riscv_feat(_) ->
     undefined.
 
-%% Upstream Linux arch/riscv/include/asm/hwcap.h aliases RISCV_ISA_EXT_SUPM to
-%% ssnpm on S-mode Linux (cpufeature.c / /proc/cpuinfo prints _ssnpm, never _supm;
-%% smnpm only aliases SUPM under CONFIG_RISCV_M_MODE / mmu: none and is handled
-%% conditionally in parse_riscv_isa/2). Runtime pointer masking also depends on
-%% CONFIG_RISCV_ISA_SUPM in the kernel (reported directly via hwprobe supm).
-normalize_riscv_multi_ext("ssnpm") -> supm;
+%% Do not infer userspace pointer masking (supm) from hardware _ssnpm/_smnpm
+%% tokens in /proc/cpuinfo because Linux gates userspace pointer masking on
+%% CONFIG_RISCV_ISA_SUPM (and S-mode !MMU prints mmu: none without M-mode
+%% smnpm aliasing). Require authoritative SYS_riscv_hwprobe EXT_SUPM or an
+%% explicit supm token instead.
 normalize_riscv_multi_ext("supm") -> supm;
 normalize_riscv_multi_ext("za64rs") -> za64rs;
 normalize_riscv_multi_ext("zaamo") -> zaamo;
@@ -917,9 +944,9 @@ normalize_riscv_multi_ext("zvksh") -> zvksh;
 normalize_riscv_multi_ext("zvkt") -> zvkt;
 normalize_riscv_multi_ext(_) -> undefined.
 
-parse_riscv_isa(<<>>, _Mmu) ->
+parse_riscv_isa(<<>>) ->
     {[], []};
-parse_riscv_isa(Bin, Mmu) when is_binary(Bin) ->
+parse_riscv_isa(Bin) when is_binary(Bin) ->
     LowerBin = ascii_lowercase(Bin),
     RestBin =
         case LowerBin of
@@ -968,8 +995,6 @@ parse_riscv_isa(Bin, Mmu) when is_binary(Bin) ->
                                 end,
                             {SAcc, [Vend | VAcc]}
                     end;
-                <<"smnpm">> when Mmu =:= <<"none">> ->
-                    {[supm | SAcc], VAcc};
                 _ ->
                     case normalize_riscv_multi_ext(binary_to_list(TokBin)) of
                         undefined -> {SAcc, VAcc};
@@ -2546,16 +2571,9 @@ parse_proc_cpuinfo(Bin) ->
             HartIsa = maps:get(<<"hart isa">>, KV, undefined),
             GlobalIsa = maps:get(<<"isa">>, KV, undefined),
             EffIsa = first_bin(HartIsa, GlobalIsa),
-            RiscvMmu =
-                case maps:get(<<"mmu">>, KV, undefined) of
-                    MmuBin when is_binary(MmuBin), byte_size(MmuBin) > 0 ->
-                        ascii_lowercase(MmuBin);
-                    _ ->
-                        undefined
-                end,
             Riscv1 =
                 case EffIsa of
-                    RBin when is_binary(RBin), byte_size(RBin) > 0 -> [{RBin, RiscvMmu} | RAcc];
+                    RBin when is_binary(RBin), byte_size(RBin) > 0 -> [RBin | RAcc];
                     _ -> RAcc
                 end,
             Uarch = empty_to_undef(maps:get(<<"uarch">>, KV, undefined)),
@@ -2594,8 +2612,7 @@ parse_proc_cpuinfo(Bin) ->
                             end,
                         Info1 = maps:merge(Info0, HartInfo),
                         Info2 = maybe_put_def(Info1, riscv_isa, EffIsa),
-                        Info3 = maybe_put_def(Info2, riscv_mmu, RiscvMmu),
-                        PAcc#{Id => Info3};
+                        PAcc#{Id => Info2};
                     _ ->
                         PAcc
                 end,

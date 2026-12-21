@@ -187,8 +187,20 @@ defmodule Silico.CPUTest do
       if pure_topo.probe.method == :pure_erlang do
         assert nif_topo.logical_cpus == pure_topo.logical_cpus
         assert nif_topo.physical_cores == pure_topo.physical_cores
-        assert nif_topo.isa.features == pure_topo.isa.features
-        assert nif_topo.isa.profile == pure_topo.isa.profile
+
+        if nif_topo.host.arch in [:riscv64, :riscv32] do
+          assert MapSet.subset?(
+                   MapSet.new(pure_topo.isa.features),
+                   MapSet.new(nif_topo.isa.features)
+                 )
+
+          if nif_topo.isa.features == pure_topo.isa.features do
+            assert nif_topo.isa.profile == pure_topo.isa.profile
+          end
+        else
+          assert nif_topo.isa.features == pure_topo.isa.features
+          assert nif_topo.isa.profile == pure_topo.isa.profile
+        end
       end
     end
   end

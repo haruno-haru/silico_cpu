@@ -788,11 +788,11 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
     ?assertNot(lists:member(v1_0, maps:get(features, IsaT))),
     ?assert(lists:member(<<"thead.vector071">>, maps:get(vendor_extensions, IsaT))),
 
-    %% Hart 0 has full RVA23U64 (with Linux /proc/cpuinfo _ssnpm), hart 1 has full RVA22U64
+    %% Hart 0 has full RVA23U64 (explicit _supm), hart 1 has full RVA22U64
     %% (lacks V and RVA23 additions) -> cross-hart intersection drops v1_0 and downgrades to rva22u64.
     Rva22Ext = "zba_zbb_zbs_zicntr_zihpm_zihintpause_zicbom_zicbop_zicboz_zfhmin_zkt_"
                "za64rs_zic64b_ziccamoa_ziccif_zicclsm_ziccrse",
-    Rva23Ext = Rva22Ext ++ "_zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_ssnpm",
+    Rva23Ext = Rva22Ext ++ "_zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_supm",
     RawAsym = #{
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         proc_cpuinfo => iolist_to_binary([
@@ -830,7 +830,7 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdcv_zba_zbb_zbs_zicntr_zihpm_zihintpause_"
                           "zicbom_zicboz_zfhmin_zkt_za64rs_zic64b_ziccamoa_ziccif_zicclsm_ziccrse_"
-                          "zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_ssnpm\n">>,
+                          "zvbb_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_supm\n">>,
         beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
     }, pure_erlang)),
     ?assertEqual(<<"rva20u64">>, maps:get(profile, IsaMissingZicbop)),
@@ -839,7 +839,7 @@ riscv_vendor_ext_and_cross_hart_intersection_test() ->
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         proc_cpuinfo => iolist_to_binary([
             "processor\t: 0\nisa\t\t: rv64imafdcv_", Rva22Ext,
-            "_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_ssnpm\n"
+            "_zvfhmin_zvkt_zicond_zfa_zcb_zihintntl_zimop_zcmop_zawrs_supm\n"
         ]),
         beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
     }, pure_erlang)),
@@ -994,7 +994,7 @@ isa_extended_arm64_hwcap_and_darwin_test() ->
 isa_extended_riscv_and_rv32_test() ->
     BaseCpu = [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}],
     Rv64Isa =
-        <<"processor\t: 0\nisa\t\t: rv64imafdcvbh_ssnpm_za64rs_zaamo_zabha_zacas_zalasr_zalrsc_zawrs_"
+        <<"processor\t: 0\nisa\t\t: rv64imafdcvbh_supm_za64rs_zaamo_zabha_zacas_zalasr_zalrsc_zawrs_"
           "zba_zbb_zbc_zbkb_zbkc_zbkx_zbs_zca_zcb_zcd_zcmop_zfa_zfbfmin_zfh_zfhmin_"
           "zic64b_zicbom_zicbop_zicboz_ziccamoa_ziccif_zicclsm_ziccrse_zicntr_zicond_zicsr_zifencei_"
           "zihintntl_zihintpause_zihpm_zimop_"
@@ -1288,7 +1288,9 @@ linux_riscv_auxv_hwprobe_and_metadata_fallbacks_test() ->
     ),
     TopoPureFb = silico_cpu:normalize_raw(PureNoProc, pure_erlang),
     ?assertEqual(64, maps:get(cache_line_size, maps:get(memory, TopoPureFb))),
-    ?assertEqual(<<"rva20u64">>, maps:get(profile, maps:get(isa, TopoPureFb))),
+    %% AT_HWCAP-only fallback exposes only single-letter base bits, so profile stays absent.
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoPureFb))),
+    ?assertNot(maps:is_key(<<"cpu.isa">>, silico_cpu_normalize:capabilities(TopoPureFb))),
     ?assertEqual([rva, rvc, rvd, rvf, rvi, rvm], maps:get(features, maps:get(isa, TopoPureFb))),
     [PlFb] = maps:get(perf_levels, maps:get(topology, TopoPureFb)),
     ?assertEqual(32768, maps:get(l1i_bytes, PlFb)),
@@ -1311,6 +1313,7 @@ linux_riscv_auxv_hwprobe_and_metadata_fallbacks_test() ->
     ?assertEqual(<<"SiFive 7-Series">>, maps:get(brand, maps:get(host, TopoNifFb))),
     [PlNifFb] = maps:get(perf_levels, maps:get(topology, TopoNifFb)),
     ?assertEqual(<<"SiFive 7-Series">>, maps:get(microarch, PlNifFb)),
+    ?assertEqual(<<"rva20u64">>, maps:get(profile, maps:get(isa, TopoNifFb))),
     ?assertEqual(
         [rva, rvc, rvd, rvf, rvi, rvm, zaamo, zalrsc, zba, zbb, zca, zcd, zicntr, zihpm],
         maps:get(features, maps:get(isa, TopoNifFb))
@@ -1508,8 +1511,9 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assertNot(silico_cpu:has_feature(TopoEmptyAuxv, zvbb)),
     ?assertEqual(maps:remove(probe, TopoZeroHwcap), maps:remove(probe, TopoEmptyAuxv)),
 
-    %% 2. RVV enabled for process (AT_HWCAP bit 21 = 1) preserves v1_0 and zv*/zve* identically,
-    %%    and realistic Linux _ssnpm resolves to supm + rva23u64 identically on NIF and pure_erlang.
+    %% 2. RVV enabled for process (AT_HWCAP bit 21 = 1) preserves v1_0 and zv*/zve*.
+    %%    Without authoritative hwprobe EXT_SUPM, /proc/cpuinfo _ssnpm fails closed
+    %%    (no supm, profile stays rva22u64); NIF with hwprobe EXT_SUPM grants supm + rva23u64.
     HwcapWithV = 16#112d bor (1 bsl 21),
     RawProcEnabled = #{
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
@@ -1529,14 +1533,23 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assert(silico_cpu:has_feature(TopoProcEnabled, zvbb)),
     ?assert(silico_cpu:has_feature(TopoProcEnabled, zve64d)),
     ?assert(silico_cpu:has_feature(TopoProcEnabled, zvfhmin)),
-    ?assert(silico_cpu:has_feature(TopoProcEnabled, supm)),
-    ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoProcEnabled))),
-    ?assertEqual(maps:remove(probe, TopoProcEnabled), maps:remove(probe, TopoProcEnabledNif)),
+    ?assertNot(silico_cpu:has_feature(TopoProcEnabled, supm)),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoProcEnabled))),
+    ?assert(silico_cpu:has_feature(TopoProcEnabledNif, supm)),
+    ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoProcEnabledNif))),
+    ?assertEqual(
+        lists:sort([supm | maps:get(features, maps:get(isa, TopoProcEnabled))]),
+        maps:get(features, maps:get(isa, TopoProcEnabledNif))
+    ),
 
     %% When authoritative hwprobe IMA_EXT_0 reports EXT_SUPM clear (e.g. CONFIG_RISCV_ISA_SUPM=n),
-    %% NIF must veto _ssnpm-inferred supm and downgrade profile from rva23u64 to rva22u64.
+    %% NIF stays fail-closed (even vetoing an explicit _supm token) and stays at rva22u64.
+    ProcExplicitSupm = iolist_to_binary([
+        "processor\t: 0\nmmu\t\t: sv48\nisa\t\t: ", Rva23BaseIsa, "_supm\n"
+    ]),
     TopoSupmVetoed = silico_cpu:normalize_raw(
         RawProcEnabled#{
+            proc_cpuinfo => ProcExplicitSupm,
             riscv_hwprobe_ima_ext_0 => true,
             riscv_hwprobe_features => [<<"rvi">>, <<"v1_0">>]
         },
@@ -1546,21 +1559,34 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoSupmVetoed))),
 
     TopoSupmVetoedEmpty = silico_cpu:normalize_raw(
-        RawProcEnabled#{riscv_hwprobe_ima_ext_0 => true},
+        RawProcEnabled#{proc_cpuinfo => ProcExplicitSupm, riscv_hwprobe_ima_ext_0 => true},
         nif
     ),
     ?assertNot(silico_cpu:has_feature(TopoSupmVetoedEmpty, supm)),
     ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoSupmVetoedEmpty))),
 
-    %% Malformed non-list riscv_hwprobe_features must not crash normalization.
+    %% Malformed non-list and improper-list riscv_hwprobe_features must not crash normalization.
     TopoBadHwprobe = silico_cpu:normalize_raw(
         RawProcEnabled#{riscv_hwprobe_features => undefined},
         nif
     ),
     ?assert(silico_cpu:has_feature(TopoBadHwprobe, v1_0)),
+    TopoImproperHwprobe = silico_cpu:normalize_raw(
+        RawProcEnabled#{riscv_hwprobe_features => [rvi | undefined]},
+        nif
+    ),
+    ?assert(silico_cpu:has_feature(TopoImproperHwprobe, v1_0)),
+    TopoImproperFallback = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112d,
+        riscv_hwprobe_features => [rvi | undefined],
+        linux_cpus => Cpu0
+    }, nif),
+    ?assertEqual([rva, rvc, rvd, rvf, rvi, rvm], maps:get(features, maps:get(isa, TopoImproperFallback))),
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoImproperFallback))),
 
-    %% S-mode _smnpm (mmu: sv48 or missing mmu) controls S-mode pointer masking and must NOT
-    %% falsely grant supm / rva23u64; M-mode _smnpm (mmu: none) or hwprobe supm DOES grant supm.
+    %% Hardware _smnpm (with sv48, missing mmu, or mmu: none) must NOT infer userspace supm
+    %% without authoritative hwprobe EXT_SUPM; hwprobe supm DOES grant supm + rva23u64.
     ProcSmnpmSmode = iolist_to_binary([
         "processor\t: 0\nmmu\t\t: sv48\nisa\t\t: ", Rva23BaseIsa, "_smnpm\n"
     ]),
@@ -1604,12 +1630,16 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
         RawProcEnabled#{proc_cpuinfo => ProcSmnpmMmode, riscv_hwprobe_features => [<<"supm">>]},
         nif
     ),
-    ?assert(silico_cpu:has_feature(TopoSmnpmMmodePure, supm)),
-    ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoSmnpmMmodePure))),
-    ?assertEqual(maps:remove(probe, TopoSmnpmMmodePure), maps:remove(probe, TopoSmnpmMmodeNif)),
+    ?assertNot(silico_cpu:has_feature(TopoSmnpmMmodePure, supm)),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoSmnpmMmodePure))),
+    ?assert(silico_cpu:has_feature(TopoSmnpmMmodeNif, supm)),
+    ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoSmnpmMmodeNif))),
 
     %% Big-endian riscv64 must never receive little-endian RVA20U64/RVA22U64/RVA23U64 profiles.
-    TopoBigRva23 = silico_cpu:normalize_raw(RawProcEnabled#{endian => big}, pure_erlang),
+    TopoBigRva23 = silico_cpu:normalize_raw(
+        RawProcEnabled#{endian => big, riscv_hwprobe_ima_ext_0 => true, riscv_hwprobe_features => [<<"supm">>]},
+        nif
+    ),
     TopoBigRva22 = silico_cpu:normalize_raw(RawProcEnabled#{endian => big, linux_hwcap => 0}, pure_erlang),
     ?assert(silico_cpu:has_feature(TopoBigRva23, supm)),
     ?assert(silico_cpu:has_feature(TopoBigRva23, v1_0)),
@@ -1696,7 +1726,37 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assertEqual(maps:get(features, maps:get(isa, TopoNewProc)), maps:get(features, maps:get(isa, TopoNewProcSupm))),
     ?assertNot(silico_cpu:has_feature(TopoNewProc, supm)),
     ?assertNot(silico_cpu:has_feature(TopoNewHwprobe, supm)),
-    lists:foreach(fun(F) -> ?assert(silico_cpu:has_feature(TopoNewProc, F)) end, NewEightRv32).
+    lists:foreach(fun(F) -> ?assert(silico_cpu:has_feature(TopoNewProc, F)) end, NewEightRv32),
+
+    %% RV32-only zcf/zilsd/zclsd must be stripped on riscv64 from both /proc/cpuinfo and hwprobe.
+    TopoRv64StripProc = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => Cpu0,
+        proc_cpuinfo => <<"processor\t: 0\nisa\t\t: rv64imafdc_zcf_zilsd_zclsd_zba\n">>
+    }, pure_erlang),
+    TopoRv64StripHwprobe = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_cpus => Cpu0,
+        riscv_hwprobe_features => [<<"rvi">>, <<"rvm">>, <<"rva">>, <<"rvf">>, <<"rvd">>, <<"rvc">>,
+                                   <<"zcf">>, <<"zilsd">>, <<"zclsd">>, <<"zba">>]
+    }, nif),
+    lists:foreach(
+        fun(F) ->
+            ?assertNot(silico_cpu:has_feature(TopoRv64StripProc, F)),
+            ?assertNot(silico_cpu:has_feature(TopoRv64StripHwprobe, F))
+        end,
+        [zcf, zilsd, zclsd]
+    ),
+    ?assert(silico_cpu:has_feature(TopoRv64StripProc, zba)),
+    ?assert(silico_cpu:has_feature(TopoRv64StripHwprobe, zba)),
+    %% RV32-only hwprobe noise must not unlock AT_HWCAP-only profile inference on riscv64.
+    TopoRv64OnlyRv32Hwprobe = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112d,
+        riscv_hwprobe_features => [<<"zcf">>, <<"zilsd">>, <<"zclsd">>],
+        linux_cpus => Cpu0
+    }, nif),
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoRv64OnlyRv32Hwprobe))).
 
 linux_riscv_marchid_hart_pairing_dt_hex_and_cache_edge_cases_test() ->
     %% 1. Arch-aware commercial marchid & global open-source marchid (CVA6).
