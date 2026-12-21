@@ -1519,7 +1519,10 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     },
     TopoProcEnabled = silico_cpu:normalize_raw(RawProcEnabled, pure_erlang),
     TopoProcEnabledNif = silico_cpu:normalize_raw(
-        RawProcEnabled#{riscv_hwprobe_features => [<<"rvi">>, <<"v1_0">>, <<"supm">>]},
+        RawProcEnabled#{
+            riscv_hwprobe_ima_ext_0 => true,
+            riscv_hwprobe_features => [<<"rvi">>, <<"v1_0">>, <<"supm">>]
+        },
         nif
     ),
     ?assert(silico_cpu:has_feature(TopoProcEnabled, v1_0)),
@@ -1529,6 +1532,32 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assert(silico_cpu:has_feature(TopoProcEnabled, supm)),
     ?assertEqual(<<"rva23u64">>, maps:get(profile, maps:get(isa, TopoProcEnabled))),
     ?assertEqual(maps:remove(probe, TopoProcEnabled), maps:remove(probe, TopoProcEnabledNif)),
+
+    %% When authoritative hwprobe IMA_EXT_0 reports EXT_SUPM clear (e.g. CONFIG_RISCV_ISA_SUPM=n),
+    %% NIF must veto _ssnpm-inferred supm and downgrade profile from rva23u64 to rva22u64.
+    TopoSupmVetoed = silico_cpu:normalize_raw(
+        RawProcEnabled#{
+            riscv_hwprobe_ima_ext_0 => true,
+            riscv_hwprobe_features => [<<"rvi">>, <<"v1_0">>]
+        },
+        nif
+    ),
+    ?assertNot(silico_cpu:has_feature(TopoSupmVetoed, supm)),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoSupmVetoed))),
+
+    TopoSupmVetoedEmpty = silico_cpu:normalize_raw(
+        RawProcEnabled#{riscv_hwprobe_ima_ext_0 => true},
+        nif
+    ),
+    ?assertNot(silico_cpu:has_feature(TopoSupmVetoedEmpty, supm)),
+    ?assertEqual(<<"rva22u64">>, maps:get(profile, maps:get(isa, TopoSupmVetoedEmpty))),
+
+    %% Malformed non-list riscv_hwprobe_features must not crash normalization.
+    TopoBadHwprobe = silico_cpu:normalize_raw(
+        RawProcEnabled#{riscv_hwprobe_features => undefined},
+        nif
+    ),
+    ?assert(silico_cpu:has_feature(TopoBadHwprobe, v1_0)),
 
     %% S-mode _smnpm (mmu: sv48 or missing mmu) controls S-mode pointer masking and must NOT
     %% falsely grant supm / rva23u64; M-mode _smnpm (mmu: none) or hwprobe supm DOES grant supm.
@@ -1640,13 +1669,14 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assertEqual(ExpectedB, maps:get(features, maps:get(isa, TopoProcB))),
     ?assertEqual(ExpectedB, maps:get(features, maps:get(isa, TopoHwprobeB))),
 
-    %% 4. All 9 newly added Linux hwprobe.h UAPI extensions decode via both /proc/cpuinfo and hwprobe.
-    NewNine = [supm, zclsd, ziccamoa, ziccif, zicclsm, ziccrse, zicfilp, zicfiss, zilsd],
-    ProcNewNine = <<"processor\t: 0\nisa\t\t: rv32imafdc_ssnpm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>,
+    %% 4. All 9 newly added Linux hwprobe.h UAPI extensions decode cleanly (RV32-only zilsd/zclsd
+    %%    on riscv32 without RV64-only supm; supm on riscv64 via _ssnpm, _supm, and hwprobe).
+    NewEightRv32 = [zclsd, ziccamoa, ziccif, zicclsm, ziccrse, zicfilp, zicfiss, zilsd],
+    ProcNewRv32 = <<"processor\t: 0\nmmu\t\t: sv32\nisa\t\t: rv32imafdc_ssnpm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>,
     TopoNewProc = silico_cpu:normalize_raw(#{
         os => linux, arch => riscv32, endian => little, ptr_bits => 32,
         linux_cpus => Cpu0,
-        proc_cpuinfo => ProcNewNine
+        proc_cpuinfo => ProcNewRv32
     }, pure_erlang),
     TopoNewProcSupm = silico_cpu:normalize_raw(#{
         os => linux, arch => riscv32, endian => little, ptr_bits => 32,
@@ -1664,7 +1694,9 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     }, nif),
     ?assertEqual(maps:get(features, maps:get(isa, TopoNewProc)), maps:get(features, maps:get(isa, TopoNewHwprobe))),
     ?assertEqual(maps:get(features, maps:get(isa, TopoNewProc)), maps:get(features, maps:get(isa, TopoNewProcSupm))),
-    lists:foreach(fun(F) -> ?assert(silico_cpu:has_feature(TopoNewProc, F)) end, NewNine).
+    ?assertNot(silico_cpu:has_feature(TopoNewProc, supm)),
+    ?assertNot(silico_cpu:has_feature(TopoNewHwprobe, supm)),
+    lists:foreach(fun(F) -> ?assert(silico_cpu:has_feature(TopoNewProc, F)) end, NewEightRv32).
 
 linux_riscv_marchid_hart_pairing_dt_hex_and_cache_edge_cases_test() ->
     %% 1. Arch-aware commercial marchid & global open-source marchid (CVA6).

@@ -343,12 +343,26 @@ extract_isa_features(Raw, ProcInfo, x86_64) ->
     {All, VExt};
 extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv32 ->
     IsaStrs = select_online_riscv_isas(Raw, ProcInfo),
+    HwprobeList =
+        case maps:get(riscv_hwprobe_features, Raw, []) of
+            L when is_list(L) -> L;
+            _ -> []
+        end,
+    HwprobeHasSupm = lists:any(
+        fun(X) -> normalize_riscv_feat(X) =:= supm end,
+        HwprobeList
+    ),
+    %% SYS_riscv_hwprobe IMA_EXT_0 is authoritative for userspace pointer masking
+    %% (RISCV_HWPROBE_EXT_SUPM requires CONFIG_RISCV_ISA_SUPM=y and 64-bit).
+    AuthoritativeExt0 =
+        maps:get(riscv_hwprobe_ima_ext_0, Raw, false) =:= true orelse
+            (HwprobeList =/= [] andalso maps:get(riscv_hwprobe_ima_ext_0, Raw, undefined) =/= false),
     {Std0, Vend} =
         case IsaStrs of
             [] ->
                 HwprobeFeats = lists:flatmap(
                     fun(X) -> expand_riscv_feat(normalize_riscv_feat(X)) end,
-                    maps:get(riscv_hwprobe_features, Raw, [])
+                    HwprobeList
                 ),
                 HwcapFeats = decode_linux_riscv_hwcap(maps:get(linux_hwcap, Raw, 0)),
                 {lists:usort(HwprobeFeats ++ HwcapFeats), []};
@@ -356,17 +370,25 @@ extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv3
                 Parsed = [parse_riscv_isa(S, Mmu) || {S, Mmu} <- IsaStrs],
                 StdLists = [S || {S, _} <- Parsed],
                 VendLists = [V || {_, V} <- Parsed],
-                HwprobeSupm =
-                    case lists:any(
-                        fun(X) -> normalize_riscv_feat(X) =:= supm end,
-                        maps:get(riscv_hwprobe_features, Raw, [])
-                    ) of
-                        true -> [supm];
-                        false -> []
+                CommonStd = intersect_lists(StdLists),
+                StdWithSupm =
+                    case {AuthoritativeExt0, HwprobeHasSupm} of
+                        {true, true} ->
+                            [supm | CommonStd];
+                        {true, false} ->
+                            [F || F <- CommonStd, F =/= supm];
+                        {false, _} ->
+                            CommonStd
                     end,
-                {intersect_lists(StdLists) ++ HwprobeSupm, intersect_lists(VendLists)}
+                {StdWithSupm, intersect_lists(VendLists)}
         end,
-    Std = gate_riscv_vector(lists:usort(Std0), Raw),
+    %% Smnpm/Ssnpm/Supm (and Linux CONFIG_RISCV_ISA_SUPM) are RV64-only.
+    StdArch =
+        case Arch of
+            riscv64 -> Std0;
+            riscv32 -> [F || F <- Std0, F =/= supm]
+        end,
+    Std = gate_riscv_vector(lists:usort(StdArch), Raw),
     VExt = lists:usort(Vend ++ maps:get(vendor_extensions, Raw, [])),
     {Std, VExt};
 extract_isa_features(Raw, _ProcInfo, _Other) ->

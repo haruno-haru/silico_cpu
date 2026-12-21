@@ -1556,6 +1556,7 @@ static void probe_linux_riscv_hwprobe(ErlNifEnv *env, ERL_NIF_TERM *root) {
     }
 
     if (has_ima_base && pairs[4].key == SILICO_HWPROBE_KEY_IMA_EXT_0) {
+        map_put(env, root, "riscv_hwprobe_ima_ext_0", enif_make_atom(env, "true"));
         uint64_t ext0 = pairs[4].value;
         if (ext0 & SILICO_HWPROBE_IMA_FD) {
             feats = enif_make_list_cell(env, make_bin(env, "rvf"), feats);
