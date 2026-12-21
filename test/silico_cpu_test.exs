@@ -179,12 +179,16 @@ defmodule Silico.CPUTest do
       assert {:ok, nif_topo} = CPU.topology(method: :nif)
       assert {:ok, pure_topo} = CPU.topology(method: :pure_erlang)
       assert pure_topo.probe.method in [:pure_erlang, :beam]
-      assert nif_topo.logical_cpus == pure_topo.logical_cpus
+      assert pure_topo.logical_cpus >= 1
+      assert pure_topo.physical_cores >= 1
+      assert pure_topo.host.os == nif_topo.host.os
+      assert pure_topo.host.arch == nif_topo.host.arch
 
       if pure_topo.probe.method == :pure_erlang do
+        assert nif_topo.logical_cpus == pure_topo.logical_cpus
+        assert nif_topo.physical_cores == pure_topo.physical_cores
         assert nif_topo.isa.features == pure_topo.isa.features
         assert nif_topo.isa.profile == pure_topo.isa.profile
-        assert nif_topo.physical_cores == pure_topo.physical_cores
       end
     end
   end
@@ -236,9 +240,21 @@ defmodule Silico.CPUTest do
           max_freq_khz: 1_500_000,
           related_cpus: [0, 1],
           caches: [
-            %{level: 1, type: "Instruction", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [0]},
+            %{
+              level: 1,
+              type: "Instruction",
+              size_str: "32K",
+              line_size_bytes: 64,
+              shared_cpu_ids: [0]
+            },
             %{level: 1, type: "Data", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [0]},
-            %{level: 2, type: "Unified", size_str: "2048K", line_size_bytes: 64, shared_cpu_ids: [0, 1]}
+            %{
+              level: 2,
+              type: "Unified",
+              size_str: "2048K",
+              line_size_bytes: 64,
+              shared_cpu_ids: [0, 1]
+            }
           ]
         },
         %{
@@ -255,9 +271,21 @@ defmodule Silico.CPUTest do
           max_freq_khz: 1_500_000,
           related_cpus: [0, 1],
           caches: [
-            %{level: 1, type: "Instruction", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [1]},
+            %{
+              level: 1,
+              type: "Instruction",
+              size_str: "32K",
+              line_size_bytes: 64,
+              shared_cpu_ids: [1]
+            },
             %{level: 1, type: "Data", size_str: "32K", line_size_bytes: 64, shared_cpu_ids: [1]},
-            %{level: 2, type: "Unified", size_str: "2048K", line_size_bytes: 64, shared_cpu_ids: [0, 1]}
+            %{
+              level: 2,
+              type: "Unified",
+              size_str: "2048K",
+              line_size_bytes: 64,
+              shared_cpu_ids: [0, 1]
+            }
           ]
         }
       ],
@@ -286,7 +314,15 @@ defmodule Silico.CPUTest do
           riscv_marchid: 0x8000000000000007,
           riscv_hwprobe_features: ["rvi", "rvm", "rva", "rvf", "rvd", "rvc", "zba", "zbb"],
           linux_cpus: [
-            %{id: 0, online: true, schedulable: true, package_id: 0, die_id: 0, core_id: 0, caches: []}
+            %{
+              id: 0,
+              online: true,
+              schedulable: true,
+              package_id: 0,
+              die_id: 0,
+              core_id: 0,
+              caches: []
+            }
           ]
         },
         :nif

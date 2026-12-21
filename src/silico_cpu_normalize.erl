@@ -202,6 +202,22 @@ sanitize_dt_utf8(Bin) ->
             undefined
     end.
 
+sanitize_utf8_bin(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
+    case trim_ascii_ws(Bin) of
+        <<>> ->
+            undefined;
+        Trimmed ->
+            case unicode:characters_to_binary(Trimmed, utf8, utf8) of
+                Valid when is_binary(Valid), byte_size(Valid) > 0 -> Valid;
+                _ -> undefined
+            end
+    end;
+sanitize_utf8_bin(_) ->
+    undefined.
+
+ascii_lowercase(Bin) when is_binary(Bin) ->
+    << <<(case C >= $A andalso C =< $Z of true -> C + 32; false -> C end)>> || <<C>> <= Bin >>.
+
 trim_ascii_ws(Bin) ->
     trim_ascii_ws_right(trim_ascii_ws_left(Bin)).
 
@@ -710,25 +726,19 @@ select_online_riscv_isas(Raw, ProcInfo) ->
     end.
 
 gate_riscv_vector(Feats, Raw) ->
-    case maps:get(riscv_v_allowed, Raw, undefined) of
-        false ->
-            %% Explicit process or policy vector disable (PR_RISCV_V_VSTATE_CTRL_OFF
-            %% or riscv_v_default_allow=0): strip v1_0 and all zv*/zve* extensions.
-            [F || F <- Feats, not is_riscv_vector_feat(F)];
-        true ->
-            Feats;
+    case maps:get(linux_hwcap, Raw, undefined) of
+        Hwcap when is_integer(Hwcap), Hwcap >= 0 ->
+            %% Linux riscv_get_elf_hwcap() sets COMPAT_HWCAP_ISA_V (bit 21) at execve()
+            %% only when full V is supported and allowed for the process. When bit 21 is
+            %% clear (including hwcap = 0 or zve*-only cores where Linux exposes no
+            %% process-wide vector policy query), fail closed by stripping v1_0 and
+            %% zv*/zve* so cached snapshots never advertise trapping vector instructions.
+            case (Hwcap band (1 bsl 21)) =:= 0 of
+                true -> [F || F <- Feats, not is_riscv_vector_feat(F)];
+                false -> Feats
+            end;
         _ ->
-            Hwcap = maps:get(linux_hwcap, Raw, undefined),
-            %% Linux clears COMPAT_HWCAP_ISA_V (bit 21) in AT_HWCAP whenever vector
-            %% execution is disabled for a full-V process. Gate only when v1_0 is
-            %% present so zve*-only cores (which never set bit 21) are preserved.
-            case is_integer(Hwcap) andalso Hwcap > 0 andalso
-                 (Hwcap band (1 bsl 21)) =:= 0 andalso lists:member(v1_0, Feats) of
-                true ->
-                    [F || F <- Feats, not is_riscv_vector_feat(F)];
-                false ->
-                    Feats
-            end
+            Feats
     end.
 
 is_riscv_vector_feat(v1_0) ->
@@ -946,9 +956,15 @@ infer_isa_profile(x86_64, Feats) ->
         {V1, <<"x86-64">>}
     ]);
 infer_isa_profile(riscv64, Feats) ->
+    %% Cumulative RV64U profiles (zicsr is implied by rvf and omitted by Linux hwprobe).
     Rva20 = [rvi, rvm, rva, rvf, rvd, rvc],
-    Rva22 = Rva20 ++ [zba, zbb, zbs],
-    Rva23 = Rva22 ++ [v1_0, zicond],
+    Rva22 = Rva20 ++ [
+        zba, zbb, zbs, zicntr, zihpm, zihintpause, zicbom, zicbop, zicboz,
+        zfhmin, zkt, za64rs, zic64b, ziccamoa, ziccif, zicclsm, ziccrse
+    ],
+    Rva23 = Rva22 ++ [
+        v1_0, zvbb, zvfhmin, zvkt, zicond, zfa, zcb, zihintntl, zimop, zcmop, zawrs, supm
+    ],
     match_feature_rules(Feats, [
         {Rva23, <<"rva23u64">>},
         {Rva22, <<"rva22u64">>},
@@ -2476,8 +2492,8 @@ parse_proc_cpuinfo(Bin) ->
         fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc, HAcc}) ->
             KV = parse_cpuinfo_block(Block),
             ProcId = parse_opt_int(maps:get(<<"processor">>, KV, undefined)),
-            Brand1 = first_bin(BAcc, maps:get(<<"model name">>, KV, maps:get(<<"hardware">>, KV, undefined))),
-            Vendor1 = first_bin(VAcc, maps:get(<<"vendor_id">>, KV, undefined)),
+            Brand1 = first_bin(BAcc, sanitize_utf8_bin(maps:get(<<"model name">>, KV, maps:get(<<"hardware">>, KV, undefined)))),
+            Vendor1 = first_bin(VAcc, sanitize_utf8_bin(maps:get(<<"vendor_id">>, KV, undefined))),
             HartIsa = maps:get(<<"hart isa">>, KV, undefined),
             GlobalIsa = maps:get(<<"isa">>, KV, undefined),
             EffIsa = first_bin(HartIsa, GlobalIsa),
@@ -2547,8 +2563,8 @@ parse_cpuinfo_block(Block) ->
         fun(Line, Acc) ->
             case binary:split(Line, <<":">>) of
                 [K, V] ->
-                    Key = list_to_binary(string:lowercase(string:trim(binary_to_list(K)))),
-                    Val = list_to_binary(string:trim(binary_to_list(V))),
+                    Key = ascii_lowercase(trim_ascii_ws(K)),
+                    Val = trim_ascii_ws(V),
                     Acc#{Key => Val};
                 _ ->
                     Acc
@@ -2631,40 +2647,50 @@ decode_riscv_mvendorid(16#804) -> <<"Tenstorrent">>;
 decode_riscv_mvendorid(16#8e0) -> <<"SOPHGO">>;
 decode_riscv_mvendorid(_) -> undefined.
 
-decode_riscv_vendor_from_uarch(Uarch) when is_binary(Uarch), byte_size(Uarch) > 0 ->
-    case binary:split(Uarch, <<",">>) of
-        [Prefix, _Rest] when byte_size(Prefix) > 0 ->
-            case string:lowercase(string:trim(binary_to_list(Prefix))) of
-                "" -> undefined;
-                "riscv" -> undefined;
-                "sifive" -> <<"SiFive">>;
-                "thead" -> <<"T-Head">>;
-                "t-head" -> <<"T-Head">>;
-                "xuantie" -> <<"T-Head">>;
-                "spacemit" -> <<"SpacemiT">>;
-                "andes" -> <<"Andes">>;
-                "andestech" -> <<"Andes">>;
-                "starfive" -> <<"StarFive">>;
-                "ventana" -> <<"Ventana">>;
-                "rivos" -> <<"Rivos">>;
-                "mips" -> <<"MIPS">>;
-                "microchip" -> <<"Microchip">>;
-                "canaan" -> <<"Canaan">>;
-                "eswin" -> <<"ESWIN">>;
-                "tenstorrent" -> <<"Tenstorrent">>;
-                "sophgo" -> <<"SOPHGO">>;
-                "openhwgroup" -> <<"OpenHW Group">>;
-                "xiangshan" -> <<"XiangShan">>;
-                [C | Tail] when C >= $a, C =< $z ->
-                    list_to_binary([C - 32 | Tail]);
-                Other ->
-                    list_to_binary(Other)
-            end;
-        _ ->
-            undefined
-    end;
-decode_riscv_vendor_from_uarch(_) ->
-    undefined.
+decode_riscv_vendor_from_uarch(Uarch) ->
+    case sanitize_utf8_bin(Uarch) of
+        undefined ->
+            undefined;
+        Clean ->
+            case binary:split(Clean, <<",">>) of
+                [Prefix, _Rest] ->
+                    case sanitize_utf8_bin(Prefix) of
+                        undefined ->
+                            undefined;
+                        CleanPrefix ->
+                            case ascii_lowercase(CleanPrefix) of
+                                <<"riscv">> -> undefined;
+                                <<"sifive">> -> <<"SiFive">>;
+                                <<"thead">> -> <<"T-Head">>;
+                                <<"t-head">> -> <<"T-Head">>;
+                                <<"xuantie">> -> <<"T-Head">>;
+                                <<"spacemit">> -> <<"SpacemiT">>;
+                                <<"andes">> -> <<"Andes">>;
+                                <<"andestech">> -> <<"Andes">>;
+                                <<"starfive">> -> <<"StarFive">>;
+                                <<"ventana">> -> <<"Ventana">>;
+                                <<"rivos">> -> <<"Rivos">>;
+                                <<"mips">> -> <<"MIPS">>;
+                                <<"microchip">> -> <<"Microchip">>;
+                                <<"canaan">> -> <<"Canaan">>;
+                                <<"eswin">> -> <<"ESWIN">>;
+                                <<"tenstorrent">> -> <<"Tenstorrent">>;
+                                <<"sophgo">> -> <<"SOPHGO">>;
+                                <<"openhwgroup">> -> <<"OpenHW Group">>;
+                                <<"xiangshan">> -> <<"XiangShan">>;
+                                _ ->
+                                    case CleanPrefix of
+                                        <<C, Tail/binary>> when C >= $a, C =< $z ->
+                                            <<(C - 32), Tail/binary>>;
+                                        _ ->
+                                            CleanPrefix
+                                    end
+                            end
+                    end;
+                _ ->
+                    undefined
+            end
+    end.
 
 -spec decode_riscv_microarch(binary() | undefined, non_neg_integer() | undefined, non_neg_integer() | undefined) ->
     binary() | undefined.
@@ -2679,46 +2705,47 @@ decode_riscv_microarch(Arch, Uarch, MvendorId, MarchId) ->
         Name -> Name
     end.
 
-decode_riscv_uarch(Uarch) when is_binary(Uarch), byte_size(Uarch) > 0 ->
-    Trimmed = string:trim(binary_to_list(Uarch)),
-    case string:lowercase(Trimmed) of
-        "" -> undefined;
-        "riscv" -> undefined;
-        "sifive,u74-mc" -> <<"SiFive U74-MC">>;
-        "sifive,u74" -> <<"SiFive U74">>;
-        "sifive,u54-mc" -> <<"SiFive U54-MC">>;
-        "sifive,u54" -> <<"SiFive U54">>;
-        "sifive,s7" -> <<"SiFive S7">>;
-        "sifive,s76" -> <<"SiFive S76">>;
-        "sifive,p550" -> <<"SiFive P550">>;
-        "sifive,p650" -> <<"SiFive P650">>;
-        "sifive,p670" -> <<"SiFive P670">>;
-        "sifive,p870" -> <<"SiFive P870">>;
-        "sifive,x280" -> <<"SiFive X280">>;
-        "spacemit,x60" -> <<"SpacemiT X60">>;
-        "spacemit,x100" -> <<"SpacemiT X100">>;
-        "thead,c906" -> <<"T-Head C906">>;
-        "thead,c908" -> <<"T-Head C908">>;
-        "thead,c910" -> <<"T-Head C910">>;
-        "thead,c920" -> <<"T-Head C920">>;
-        "xuantie,c906" -> <<"T-Head C906">>;
-        "xuantie,c908" -> <<"T-Head C908">>;
-        "xuantie,c910" -> <<"T-Head C910">>;
-        "xuantie,c920" -> <<"T-Head C920">>;
-        "starfive,dubhe-80" -> <<"StarFive Dubhe-80">>;
-        "starfive,dubhe-90" -> <<"StarFive Dubhe-90">>;
-        "andestech,ax45" -> <<"Andes AX45">>;
-        "andes,ax45" -> <<"Andes AX45">>;
-        "andestech,ax45mp" -> <<"Andes AX45MP">>;
-        "andes,ax45mp" -> <<"Andes AX45MP">>;
-        "ventana,veyron-v1" -> <<"Ventana Veyron-V1">>;
-        "tenstorrent,ascalon" -> <<"Tenstorrent Ascalon">>;
-        "xiangshan,nanhu" -> <<"XiangShan Nanhu">>;
-        "xiangshan,kunminghu" -> <<"XiangShan Kunminghu">>;
-        _ -> list_to_binary(Trimmed)
-    end;
-decode_riscv_uarch(_) ->
-    undefined.
+decode_riscv_uarch(Uarch) ->
+    case sanitize_utf8_bin(Uarch) of
+        undefined ->
+            undefined;
+        Clean ->
+            case ascii_lowercase(Clean) of
+                <<"riscv">> -> undefined;
+                <<"sifive,u74-mc">> -> <<"SiFive U74-MC">>;
+                <<"sifive,u74">> -> <<"SiFive U74">>;
+                <<"sifive,u54-mc">> -> <<"SiFive U54-MC">>;
+                <<"sifive,u54">> -> <<"SiFive U54">>;
+                <<"sifive,s7">> -> <<"SiFive S7">>;
+                <<"sifive,s76">> -> <<"SiFive S76">>;
+                <<"sifive,p550">> -> <<"SiFive P550">>;
+                <<"sifive,p650">> -> <<"SiFive P650">>;
+                <<"sifive,p670">> -> <<"SiFive P670">>;
+                <<"sifive,p870">> -> <<"SiFive P870">>;
+                <<"sifive,x280">> -> <<"SiFive X280">>;
+                <<"spacemit,x60">> -> <<"SpacemiT X60">>;
+                <<"spacemit,x100">> -> <<"SpacemiT X100">>;
+                <<"thead,c906">> -> <<"T-Head C906">>;
+                <<"thead,c908">> -> <<"T-Head C908">>;
+                <<"thead,c910">> -> <<"T-Head C910">>;
+                <<"thead,c920">> -> <<"T-Head C920">>;
+                <<"xuantie,c906">> -> <<"T-Head C906">>;
+                <<"xuantie,c908">> -> <<"T-Head C908">>;
+                <<"xuantie,c910">> -> <<"T-Head C910">>;
+                <<"xuantie,c920">> -> <<"T-Head C920">>;
+                <<"starfive,dubhe-80">> -> <<"StarFive Dubhe-80">>;
+                <<"starfive,dubhe-90">> -> <<"StarFive Dubhe-90">>;
+                <<"andestech,ax45">> -> <<"Andes AX45">>;
+                <<"andes,ax45">> -> <<"Andes AX45">>;
+                <<"andestech,ax45mp">> -> <<"Andes AX45MP">>;
+                <<"andes,ax45mp">> -> <<"Andes AX45MP">>;
+                <<"ventana,veyron-v1">> -> <<"Ventana Veyron-V1">>;
+                <<"tenstorrent,ascalon">> -> <<"Tenstorrent Ascalon">>;
+                <<"xiangshan,nanhu">> -> <<"XiangShan Nanhu">>;
+                <<"xiangshan,kunminghu">> -> <<"XiangShan Kunminghu">>;
+                _ -> Clean
+            end
+    end.
 
 -spec decode_riscv_marchid(atom(), non_neg_integer() | undefined, non_neg_integer() | undefined) ->
     binary() | undefined.

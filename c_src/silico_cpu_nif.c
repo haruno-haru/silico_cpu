@@ -22,14 +22,20 @@
 #endif
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sched.h>
 #if defined(__aarch64__) || defined(__riscv)
 #include <sys/auxv.h>
+#endif
+#if defined(__aarch64__)
 #include <sys/prctl.h>
 #endif
 #include <sys/syscall.h>
 #if defined(__GLIBC__) && !defined(__UCLIBC__)
 #include <gnu/libc-version.h>
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
 #endif
 #endif
 
@@ -854,14 +860,21 @@ static int read_file_str(const char *path, char *buf, size_t cap) {
 
 static int read_file_dt_str(const char *path, char *buf, size_t cap) {
     if (!path || !buf || cap == 0) return 0;
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    size_t n = fread(buf, 1, cap - 1, f);
-    if (ferror(f)) {
-        fclose(f);
-        return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t n = 0;
+    size_t max_read = cap - 1;
+    while (n < max_read) {
+        ssize_t r = read(fd, buf + n, max_read - n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return 0;
+        }
+        if (r == 0) break;
+        n += (size_t)r;
     }
-    fclose(f);
+    close(fd);
     buf[n] = '\0';
     /* Device-tree string properties are NUL-terminated; stop at the first NUL. */
     size_t len = 0;
@@ -1298,7 +1311,7 @@ static void probe_linux_cgroup(ErlNifEnv *env, ERL_NIF_TERM *root) {
 }
 
 static ERL_NIF_TERM read_proc_cpuinfo(ErlNifEnv *env) {
-    FILE *f = fopen("/proc/cpuinfo", "r");
+    FILE *f = fopen("/proc/cpuinfo", "rb");
     if (!f) return make_bin(env, "");
 
     size_t cap = 16384;
@@ -1309,18 +1322,29 @@ static ERL_NIF_TERM read_proc_cpuinfo(ErlNifEnv *env) {
         return make_bin(env, "");
     }
     int truncated = 0;
+    int io_err = 0;
     const size_t max_cap = 4 * 1024 * 1024;
     for (;;) {
         if (len == cap) {
             if (cap >= max_cap) {
-                if (fgetc(f) != EOF) truncated = 1;
+                int next_ch = fgetc(f);
+                if (ferror(f)) {
+                    io_err = 1;
+                } else if (next_ch != EOF) {
+                    truncated = 1;
+                }
                 break;
             }
             size_t ncap = cap * 2;
             if (ncap > max_cap) ncap = max_cap;
             char *nb = (char *)realloc(buf, ncap);
             if (!nb) {
-                if (fgetc(f) != EOF) truncated = 1;
+                int next_ch = fgetc(f);
+                if (ferror(f)) {
+                    io_err = 1;
+                } else if (next_ch != EOF) {
+                    truncated = 1;
+                }
                 break;
             }
             buf = nb;
@@ -1328,19 +1352,31 @@ static ERL_NIF_TERM read_proc_cpuinfo(ErlNifEnv *env) {
         }
         size_t r = fread(buf + len, 1, cap - len, f);
         len += r;
+        if (ferror(f)) {
+            io_err = 1;
+            break;
+        }
         if (r == 0) break;
     }
     fclose(f);
-    if (truncated && len >= 2) {
-        /* Discard any trailing partial CPU block so cross-core flag intersection stays intact. */
-        size_t cut = len;
-        for (size_t i = len - 1; i > 0; i--) {
-            if (buf[i] == '\n' && buf[i - 1] == '\n') {
-                cut = i + 1;
+    if (io_err) {
+        free(buf);
+        return make_bin(env, "");
+    }
+    if (truncated) {
+        /* Discard any trailing partial CPU block (LF or CRLF) so cross-core
+           feature intersection never sees a bisected block or token. */
+        size_t cut = 0;
+        for (size_t i = len; i > 1; i--) {
+            size_t idx = i - 1;
+            if (buf[idx] == '\n' &&
+                (buf[idx - 1] == '\n' ||
+                 (buf[idx - 1] == '\r' && idx >= 2 && buf[idx - 2] == '\n'))) {
+                cut = idx + 1;
                 break;
             }
         }
-        if (cut < len) len = cut;
+        len = cut;
     }
     ERL_NIF_TERM bin = make_bin_len(env, buf, len);
     free(buf);
@@ -1938,36 +1974,13 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         if (l2_sz > 0)  map_put(env, &root, "l2_bytes",  enif_make_uint64(env, (uint64_t)l2_sz));
     }
 
-    /* Query thread-level RVV execution policy (Linux >= 6.5 PR_RISCV_V_GET_CONTROL)
-       so both full-V and zve*-only cores accurately detect disabled vector state. */
-#ifndef PR_RISCV_V_GET_CONTROL
-#define PR_RISCV_V_GET_CONTROL 70
-#endif
-#ifndef PR_RISCV_V_VSTATE_CTRL_CUR_MASK
-#define PR_RISCV_V_VSTATE_CTRL_CUR_MASK 0x3
-#endif
-#ifndef PR_RISCV_V_VSTATE_CTRL_OFF
-#define PR_RISCV_V_VSTATE_CTRL_OFF 0x1
-#endif
-#ifndef PR_RISCV_V_VSTATE_CTRL_ON
-#define PR_RISCV_V_VSTATE_CTRL_ON 0x2
-#endif
-    {
-        int vctrl = prctl(PR_RISCV_V_GET_CONTROL, 0, 0, 0, 0);
-        if (vctrl >= 0) {
-            int cur = vctrl & PR_RISCV_V_VSTATE_CTRL_CUR_MASK;
-            if (cur == PR_RISCV_V_VSTATE_CTRL_ON) {
-                map_put(env, &root, "riscv_v_allowed", enif_make_atom(env, "true"));
-            } else if (cur == PR_RISCV_V_VSTATE_CTRL_OFF) {
-                map_put(env, &root, "riscv_v_allowed", enif_make_atom(env, "false"));
-            }
-        }
-    }
-
     /* Query SYS_riscv_hwprobe as a /proc-independent fallback for IDs and ISA bits.
-       Do not execute csrr vlenb here: Linux does not expose vlenb via procfs/sysfs
-       (so emitting it would break NIF/pure_erlang parity) and csrr vlenb traps with
-       SIGILL when a task has PR_RISCV_V_VSTATE_CTRL_OFF or riscv_v_default_allow=0. */
+       Do not query thread-local prctl(PR_RISCV_V_GET_CONTROL) here because probe_raw/0
+       runs on a dirty I/O scheduler thread while silico_cpu caches snapshots VM-wide;
+       process-wide RVV gating uses AT_HWCAP bit 21 (COMPAT_HWCAP_ISA_V) identically
+       across NIF and pure_erlang. Do not execute csrr vlenb here either: Linux does
+       not expose vlenb via procfs/sysfs and csrr vlenb traps with SIGILL when RVV is
+       disabled. */
     probe_linux_riscv_hwprobe(env, &root);
 #endif
 

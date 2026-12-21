@@ -50,7 +50,10 @@ defmodule Silico.CPU.Types do
     (intersecting CPUID + XGETBV with `/proc/cpuinfo` on Linux x86_64, kernel-sanitized
     HWCAPs on Linux ARM64, and cross-hart `isa` strings on RISC-V). On Linux x86_64,
     `amx_*` flags reflect OS XSTATE support; per-process tile execution also requires
-    `arch_prctl(ARCH_REQ_XCOMP_PERM)`. Vendor-specific extensions are segregated into
+    `arch_prctl(ARCH_REQ_XCOMP_PERM)`. On Linux RISC-V, vector features (`v1_0`, `zv*`,
+    `zve*`) are gated fail-closed on process-wide `AT_HWCAP` bit 21
+    (`COMPAT_HWCAP_ISA_V`), avoiding VM-wide caching of per-thread
+    `prctl(PR_RISCV_V_GET_CONTROL)` state. Vendor-specific extensions are segregated into
     `vendor_extensions`, and vector width (`vlen_bits`) is kept separate from streaming
     matrix width (`sme_svl_bits`).
     """

@@ -1,6 +1,13 @@
 -module(silico_cpu_linux_pure).
 
--export([probe_raw/0, parse_cpulist/1, parse_auxv/3, apply_auxv/3, parse_cgroup_v1_cpu_path/1]).
+-export([
+    probe_raw/0,
+    parse_cpulist/1,
+    parse_auxv/3,
+    apply_auxv/3,
+    parse_cgroup_v1_cpu_path/1,
+    read_file_prefix/2
+]).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -44,9 +51,8 @@ do_probe(CpuIds) ->
     },
     Base0a = apply_auxv(Base0, Arch, Auxv),
     Base0b = probe_arm64_vector_lengths(Base0a, Arch),
-    Base0c = probe_riscv_vector_policy(Base0b, Arch),
-    Base0d = maybe_put_dt_string(Base0c, dt_model, "/proc/device-tree/model"),
-    Base1 = maybe_put_cpulist(Base0d, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
+    Base0c = maybe_put_dt_string(Base0b, dt_model, "/proc/device-tree/model"),
+    Base1 = maybe_put_cpulist(Base0c, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
     Base2 = maybe_put_cpulist(Base1, intel_atom_cpu_ids, "/sys/devices/cpu_atom/cpus"),
     Base3 = maybe_put_cpulist(Base2, intel_lowpower_cpu_ids, "/sys/devices/cpu_lowpower/cpus"),
     probe_cgroup(Base3).
@@ -342,20 +348,6 @@ probe_arm64_vector_lengths(Base0, aarch64) ->
 probe_arm64_vector_lengths(Base0, _) ->
     Base0.
 
-probe_riscv_vector_policy(Base0, Arch) when Arch =:= riscv64; Arch =:= riscv32 ->
-    Hw = maps:get(linux_hwcap, Base0, 0),
-    case (Hw band (1 bsl 21)) =:= 0 of
-        true ->
-            case read_int_file("/proc/sys/abi/riscv_v_default_allow") of
-                {ok, 0} -> Base0#{riscv_v_allowed => false};
-                _ -> Base0
-            end;
-        false ->
-            Base0
-    end;
-probe_riscv_vector_policy(Base0, _) ->
-    Base0.
-
 -spec parse_cpulist(string() | binary()) -> [non_neg_integer()].
 parse_cpulist(Bin) when is_binary(Bin) ->
     parse_cpulist(binary_to_list(Bin));
@@ -455,7 +447,7 @@ maybe_put_trimmed_bin(Map, Key, Path) ->
     end.
 
 maybe_put_dt_string(Map, Key, Path) ->
-    case prim_file:read_file(Path) of
+    case read_file_prefix(Path, 255) of
         {ok, Bin} when byte_size(Bin) > 0 ->
             case silico_cpu_normalize:clean_dt_string(Bin) of
                 undefined -> Map;
@@ -463,6 +455,33 @@ maybe_put_dt_string(Map, Key, Path) ->
             end;
         _ ->
             Map
+    end.
+
+-spec read_file_prefix(file:filename_all(), pos_integer()) -> {ok, binary()} | {error, term()}.
+read_file_prefix(Path, MaxBytes) when is_integer(MaxBytes), MaxBytes > 0 ->
+    case prim_file:open(Path, [read, raw, binary]) of
+        {ok, Fd} ->
+            try
+                read_file_prefix_loop(Fd, MaxBytes, [])
+            after
+                _ = prim_file:close(Fd)
+            end;
+        Err ->
+            Err
+    end.
+
+read_file_prefix_loop(_Fd, 0, Acc) ->
+    {ok, iolist_to_binary(lists:reverse(Acc))};
+read_file_prefix_loop(Fd, Remaining, Acc) ->
+    case prim_file:read(Fd, Remaining) of
+        {ok, Chunk} when byte_size(Chunk) =:= 0 ->
+            {ok, iolist_to_binary(lists:reverse(Acc))};
+        {ok, Chunk} ->
+            read_file_prefix_loop(Fd, Remaining - byte_size(Chunk), [Chunk | Acc]);
+        eof ->
+            {ok, iolist_to_binary(lists:reverse(Acc))};
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 read_pos_int_file(Path) ->
@@ -570,7 +589,7 @@ apply_auxv(Base0, Arch, Auxv) ->
             Base2 =
                 case maps:get(hwcap, Auxv, undefined) of
                     H1 when is_integer(H1) -> Base1#{linux_hwcap => H1};
-                    _ -> Base1
+                    _ -> Base1#{linux_hwcap => maps:get(linux_hwcap, Base1, 0)}
                 end,
             Base3 = maybe_put_auxv_cache_line(Base2, Auxv),
             Base4 = maybe_put_auxv_pos(Base3, l1i_bytes, maps:get(l1i_cache_size, Auxv, undefined)),
