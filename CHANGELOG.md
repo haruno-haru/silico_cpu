@@ -2,6 +2,17 @@
 
 All notable changes to `silico_cpu` are documented in this file.
 
+## [0.1.4] - 2026-12-21
+
+### Added
+- Full Linux RISC-V hardware probing across both the C11 NIF and pure-Erlang paths: `SYS_riscv_hwprobe` (all upstream `IMA_EXT_0` and `IMA_EXT_1` extension bits, `BASE_BEHAVIOR_IMA`, and vendor/arch/imp IDs), `/proc/self/auxv` (`AT_HWCAP`, `AT_L1I/L1D/L2_CACHESIZE`, and `AT_L1I/L1D/L2_CACHEGEOMETRY`), per-hart `hart isa`/`uarch`/`mvendorid`/`marchid`/`mimpid` parsing, JEDEC JEP106 `mvendorid` decoding, and `/proc/device-tree/model` brand fallback.
+- Ratified little-endian `rva22u64` and `rva23u64` profile inference with full mandatory extension checks (`B` -> `zba`/`zbb`/`zbs`, `zicbop`, `supm` via authoritative `SYS_riscv_hwprobe` `EXT_SUPM`).
+
+### Fixed
+- Gate Linux RISC-V standard vector features (`v1_0`, `zv*`, `zve*`) fail-closed on process-wide `AT_HWCAP` bit 21 (`COMPAT_HWCAP_ISA_V`), keep `supm` fail-closed without authoritative `SYS_riscv_hwprobe` `EXT_SUPM`, suppress `isa.profile` on `AT_HWCAP`-only fallback, and filter XLEN-specific extensions (`supm` on RV32; `zcf`/`zilsd`/`zclsd` on RV64).
+- Align bounded 255-byte `EINTR`-safe `/proc/device-tree/model` reads, `EIO`/CRLF-safe `/proc/cpuinfo` truncation handling, UTF-8/JSON sanitization for `dt_model`/`uarch`/`x*` vendor extensions, online-only CPU ISA intersection, and RISC-V cache-line precedence across NIF and `pure_erlang`.
+- Bump internal `persistent_term` snapshot version (`?SNAPSHOT_VSN = 2`) for clean hot code upgrades.
+
 ## [0.1.3] - 2026-12-18
 
 ### Added

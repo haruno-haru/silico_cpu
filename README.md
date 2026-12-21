@@ -267,7 +267,7 @@ iex> Silico.CPU.topology()
 ```elixir
 # mix.exs
 def deps do
-  [{:silico_cpu, "~> 0.1.3"}]
+  [{:silico_cpu, "~> 0.1.4"}]
 end
 ```
 
@@ -290,7 +290,7 @@ json = Jason.encode!(topo)                             # also supports Elixir 1.
 
 ```erlang
 %% rebar.config
-{deps, [{silico_cpu, "0.1.3"}]}.
+{deps, [{silico_cpu, "0.1.4"}]}.
 ```
 
 ```erlang
@@ -368,8 +368,8 @@ NIF opt-out precedence (highest to lowest):
 
 ## Platform Support
 
-- **Live hardware tested**: macOS (`aarch64`), Linux (`aarch64`, `x86_64`).
-- **Fixture tested**: hybrid `x86_64` (SMT, cgroup quotas, multi-NUMA/sub-NUMA `+sct`), `riscv64`, and `wasm32`/`wasm64` fallback.
+- **Live hardware tested**: macOS (`aarch64`), Linux (`aarch64`, `x86_64`, `riscv64`).
+- **Fixture tested**: hybrid `x86_64` (SMT, cgroup quotas, multi-NUMA/sub-NUMA `+sct`), heterogeneous `riscv64` / `riscv32`, and `wasm32`/`wasm64` fallback.
 
 ## License
 
