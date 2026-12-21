@@ -44,8 +44,9 @@ do_probe(CpuIds) ->
     },
     Base0a = apply_auxv(Base0, Arch, Auxv),
     Base0b = probe_arm64_vector_lengths(Base0a, Arch),
-    Base0c = maybe_put_dt_string(Base0b, dt_model, "/proc/device-tree/model"),
-    Base1 = maybe_put_cpulist(Base0c, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
+    Base0c = probe_riscv_vector_policy(Base0b, Arch),
+    Base0d = maybe_put_dt_string(Base0c, dt_model, "/proc/device-tree/model"),
+    Base1 = maybe_put_cpulist(Base0d, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
     Base2 = maybe_put_cpulist(Base1, intel_atom_cpu_ids, "/sys/devices/cpu_atom/cpus"),
     Base3 = maybe_put_cpulist(Base2, intel_lowpower_cpu_ids, "/sys/devices/cpu_lowpower/cpus"),
     probe_cgroup(Base3).
@@ -341,6 +342,20 @@ probe_arm64_vector_lengths(Base0, aarch64) ->
 probe_arm64_vector_lengths(Base0, _) ->
     Base0.
 
+probe_riscv_vector_policy(Base0, Arch) when Arch =:= riscv64; Arch =:= riscv32 ->
+    Hw = maps:get(linux_hwcap, Base0, 0),
+    case (Hw band (1 bsl 21)) =:= 0 of
+        true ->
+            case read_int_file("/proc/sys/abi/riscv_v_default_allow") of
+                {ok, 0} -> Base0#{riscv_v_allowed => false};
+                _ -> Base0
+            end;
+        false ->
+            Base0
+    end;
+probe_riscv_vector_policy(Base0, _) ->
+    Base0.
+
 -spec parse_cpulist(string() | binary()) -> [non_neg_integer()].
 parse_cpulist(Bin) when is_binary(Bin) ->
     parse_cpulist(binary_to_list(Bin));
@@ -566,20 +581,15 @@ apply_auxv(Base0, Arch, Auxv) ->
     end.
 
 maybe_put_auxv_cache_line(Map, Auxv) ->
-    case maps:get(cache_line_size, Map, undefined) of
-        N when is_integer(N), N > 0 ->
-            Map;
-        _ ->
-            Geoms = [
-                maps:get(l1d_cache_geometry, Auxv, 0),
-                maps:get(l1i_cache_geometry, Auxv, 0),
-                maps:get(l2_cache_geometry, Auxv, 0)
-            ],
-            Lines = [G band 16#ffff || G <- Geoms, is_integer(G), (G band 16#ffff) > 0],
-            case Lines of
-                [Line | _] -> Map#{cache_line_size => Line};
-                [] -> Map
-            end
+    Geoms = [
+        maps:get(l1d_cache_geometry, Auxv, 0),
+        maps:get(l1i_cache_geometry, Auxv, 0),
+        maps:get(l2_cache_geometry, Auxv, 0)
+    ],
+    Lines = [G band 16#ffff || G <- Geoms, is_integer(G), (G band 16#ffff) > 0],
+    case Lines of
+        [Line | _] -> maybe_put_auxv_pos(Map, auxv_cache_line_size, Line);
+        [] -> Map
     end.
 
 maybe_put_auxv_pos(Map, Key, Val) when is_integer(Val), Val > 0 ->

@@ -25,8 +25,6 @@
 #include <sched.h>
 #if defined(__aarch64__) || defined(__riscv)
 #include <sys/auxv.h>
-#endif
-#if defined(__aarch64__)
 #include <sys/prctl.h>
 #endif
 #include <sys/syscall.h>
@@ -842,6 +840,10 @@ static int read_file_str(const char *path, char *buf, size_t cap) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     size_t n = fread(buf, 1, cap - 1, f);
+    if (ferror(f)) {
+        fclose(f);
+        return 0;
+    }
     fclose(f);
     buf[n] = '\0';
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
@@ -855,6 +857,10 @@ static int read_file_dt_str(const char *path, char *buf, size_t cap) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     size_t n = fread(buf, 1, cap - 1, f);
+    if (ferror(f)) {
+        fclose(f);
+        return 0;
+    }
     fclose(f);
     buf[n] = '\0';
     /* Device-tree string properties are NUL-terminated; stop at the first NUL. */
@@ -1647,16 +1653,10 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     long ps = sysconf(_SC_PAGESIZE);
     if (ps > 0) map_put(env, &root, "page_size", enif_make_uint64(env, (uint64_t)ps));
 
-#if defined(__riscv)
-    int have_cache_line_size = 0;
-#endif
 #if defined(_SC_LEVEL1_DCACHE_LINESIZE)
     long cls = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
     if (cls > 0) {
         map_put(env, &root, "cache_line_size", enif_make_uint64(env, (uint64_t)cls));
-#if defined(__riscv)
-        have_cache_line_size = 1;
-#endif
     }
 #endif
 
@@ -1921,12 +1921,12 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     unsigned long hwcap = getauxval(AT_HWCAP);
     map_put(env, &root, "linux_hwcap", enif_make_uint64(env, (uint64_t)hwcap));
 
-    if (!have_cache_line_size) {
+    {
         unsigned long line = getauxval(AT_L1D_CACHEGEOMETRY) & 0xffffUL;
         if (line == 0) line = getauxval(AT_L1I_CACHEGEOMETRY) & 0xffffUL;
         if (line == 0) line = getauxval(AT_L2_CACHEGEOMETRY) & 0xffffUL;
         if (line > 0) {
-            map_put(env, &root, "cache_line_size", enif_make_uint64(env, (uint64_t)line));
+            map_put(env, &root, "auxv_cache_line_size", enif_make_uint64(env, (uint64_t)line));
         }
     }
     {
@@ -1936,6 +1936,32 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
         if (l1i_sz > 0) map_put(env, &root, "l1i_bytes", enif_make_uint64(env, (uint64_t)l1i_sz));
         if (l1d_sz > 0) map_put(env, &root, "l1d_bytes", enif_make_uint64(env, (uint64_t)l1d_sz));
         if (l2_sz > 0)  map_put(env, &root, "l2_bytes",  enif_make_uint64(env, (uint64_t)l2_sz));
+    }
+
+    /* Query thread-level RVV execution policy (Linux >= 6.5 PR_RISCV_V_GET_CONTROL)
+       so both full-V and zve*-only cores accurately detect disabled vector state. */
+#ifndef PR_RISCV_V_GET_CONTROL
+#define PR_RISCV_V_GET_CONTROL 70
+#endif
+#ifndef PR_RISCV_V_VSTATE_CTRL_CUR_MASK
+#define PR_RISCV_V_VSTATE_CTRL_CUR_MASK 0x3
+#endif
+#ifndef PR_RISCV_V_VSTATE_CTRL_OFF
+#define PR_RISCV_V_VSTATE_CTRL_OFF 0x1
+#endif
+#ifndef PR_RISCV_V_VSTATE_CTRL_ON
+#define PR_RISCV_V_VSTATE_CTRL_ON 0x2
+#endif
+    {
+        int vctrl = prctl(PR_RISCV_V_GET_CONTROL, 0, 0, 0, 0);
+        if (vctrl >= 0) {
+            int cur = vctrl & PR_RISCV_V_VSTATE_CTRL_CUR_MASK;
+            if (cur == PR_RISCV_V_VSTATE_CTRL_ON) {
+                map_put(env, &root, "riscv_v_allowed", enif_make_atom(env, "true"));
+            } else if (cur == PR_RISCV_V_VSTATE_CTRL_OFF) {
+                map_put(env, &root, "riscv_v_allowed", enif_make_atom(env, "false"));
+            }
+        }
     }
 
     /* Query SYS_riscv_hwprobe as a /proc-independent fallback for IDs and ISA bits.

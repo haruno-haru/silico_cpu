@@ -169,7 +169,8 @@ infer_riscv_brand(Raw, ProcInfo, Topo, Arch) ->
     end.
 
 %% Pure byte-level DT string sanitizer matching C read_file_dt_str(..., 256):
-%% cap to 255 bytes, stop at the first NUL byte, and trim ASCII whitespace only.
+%% cap to 255 bytes, stop at the first NUL byte, trim ASCII whitespace only,
+%% and enforce valid UTF-8 so normalized snapshots remain JSON-encodable.
 -spec clean_dt_string(term()) -> binary() | undefined.
 clean_dt_string(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
     Capped =
@@ -182,12 +183,24 @@ clean_dt_string(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
             [H | _] -> H;
             _ -> Capped
         end,
-    case trim_ascii_ws(Head) of
-        <<>> -> undefined;
-        Trimmed -> Trimmed
-    end;
+    sanitize_dt_utf8(trim_ascii_ws(Head));
 clean_dt_string(_) ->
     undefined.
+
+sanitize_dt_utf8(<<>>) ->
+    undefined;
+sanitize_dt_utf8(Bin) ->
+    case unicode:characters_to_binary(Bin, utf8, utf8) of
+        Valid when is_binary(Valid), byte_size(Valid) > 0 ->
+            Valid;
+        {incomplete, Prefix, _Rest} when is_binary(Prefix) ->
+            case trim_ascii_ws(Prefix) of
+                <<>> -> undefined;
+                Clean -> Clean
+            end;
+        _ ->
+            undefined
+    end.
 
 trim_ascii_ws(Bin) ->
     trim_ascii_ws_right(trim_ascii_ws_left(Bin)).
@@ -210,12 +223,11 @@ trim_ascii_ws_right(Bin) ->
 
 build_memory(Raw, Arch) ->
     PageSize = maps:get(page_size, Raw, undefined),
-    LineSize0 = maps:get(cache_line_size, Raw, undefined),
-    LineSize =
-        case LineSize0 of
-            N when is_integer(N), N > 0 -> N;
-            _ -> infer_cache_line_from_linux_cpus(maps:get(linux_cpus, Raw, []))
-        end,
+    LineSize = first_defined([
+        opt_pos_int(maps:get(cache_line_size, Raw, undefined)),
+        infer_cache_line_from_linux_cpus(maps:get(linux_cpus, Raw, [])),
+        opt_pos_int(maps:get(auxv_cache_line_size, Raw, undefined))
+    ]),
     MemModel =
         case Arch of
             x86_64 -> tso;
@@ -330,7 +342,7 @@ extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv3
                 VendLists = [V || {_, V} <- Parsed],
                 {intersect_lists(StdLists), intersect_lists(VendLists)}
         end,
-    Std = gate_riscv_vector_by_hwcap(lists:usort(Std0), maps:get(linux_hwcap, Raw, undefined)),
+    Std = gate_riscv_vector(lists:usort(Std0), Raw),
     VExt = lists:usort(Vend ++ maps:get(vendor_extensions, Raw, [])),
     {Std, VExt};
 extract_isa_features(Raw, _ProcInfo, _Other) ->
@@ -697,19 +709,27 @@ select_online_riscv_isas(Raw, ProcInfo) ->
             end
     end.
 
-gate_riscv_vector_by_hwcap(Feats, Hwcap) when is_integer(Hwcap), Hwcap > 0 ->
-    %% Linux clears COMPAT_HWCAP_ISA_V (bit 21) in AT_HWCAP whenever vector execution
-    %% is disabled for the current process (e.g. riscv_v_default_allow=0 or
-    %% PR_RISCV_V_VSTATE_CTRL_OFF). Strip v1_0 and vector-dependent zv* features so
-    %% callers never execute RVV instructions and trap with SIGILL.
-    case (Hwcap band (1 bsl 21)) =:= 0 andalso lists:member(v1_0, Feats) of
-        true ->
-            [F || F <- Feats, not is_riscv_vector_feat(F)];
+gate_riscv_vector(Feats, Raw) ->
+    case maps:get(riscv_v_allowed, Raw, undefined) of
         false ->
-            Feats
-    end;
-gate_riscv_vector_by_hwcap(Feats, _Hwcap) ->
-    Feats.
+            %% Explicit process or policy vector disable (PR_RISCV_V_VSTATE_CTRL_OFF
+            %% or riscv_v_default_allow=0): strip v1_0 and all zv*/zve* extensions.
+            [F || F <- Feats, not is_riscv_vector_feat(F)];
+        true ->
+            Feats;
+        _ ->
+            Hwcap = maps:get(linux_hwcap, Raw, undefined),
+            %% Linux clears COMPAT_HWCAP_ISA_V (bit 21) in AT_HWCAP whenever vector
+            %% execution is disabled for a full-V process. Gate only when v1_0 is
+            %% present so zve*-only cores (which never set bit 21) are preserved.
+            case is_integer(Hwcap) andalso Hwcap > 0 andalso
+                 (Hwcap band (1 bsl 21)) =:= 0 andalso lists:member(v1_0, Feats) of
+                true ->
+                    [F || F <- Feats, not is_riscv_vector_feat(F)];
+                false ->
+                    Feats
+            end
+    end.
 
 is_riscv_vector_feat(v1_0) ->
     true;
@@ -2450,7 +2470,8 @@ fmt_range(A, B) -> integer_to_list(A) ++ "-" ++ integer_to_list(B).
 parse_proc_cpuinfo(<<>>) ->
     #{per_cpu => #{}, common_features => [], riscv_isas => [], riscv_harts => []};
 parse_proc_cpuinfo(Bin) ->
-    Blocks = binary:split(Bin, <<"\n\n">>, [global, trim_all]),
+    NormBin = binary:replace(Bin, <<"\r\n">>, <<"\n">>, [global]),
+    Blocks = binary:split(NormBin, <<"\n\n">>, [global, trim_all]),
     {PerCpu, FeatLists, Brand, Vendor, RiscvIsas, RiscvHarts} = lists:foldl(
         fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc, HAcc}) ->
             KV = parse_cpuinfo_block(Block),
