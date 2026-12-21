@@ -194,7 +194,7 @@ defmodule Silico.CPUTest do
                    MapSet.new(nif_topo.isa.features)
                  )
 
-          if nif_topo.isa.features == pure_topo.isa.features and not is_nil(pure_topo.isa.profile) do
+          if nif_topo.isa.features == pure_topo.isa.features do
             assert nif_topo.isa.profile == pure_topo.isa.profile
           end
         else
