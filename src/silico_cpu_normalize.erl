@@ -369,17 +369,27 @@ extract_isa_features(Raw, ProcInfo, Arch) when Arch =:= riscv64; Arch =:= riscv3
     {Std0, Vend, AllowProfile} =
         case IsaStrs of
             [] ->
-                HwprobeFeats = filter_riscv_arch_feats(
+                HwprobeFeats0 = filter_riscv_arch_feats(
                     Arch,
                     lists:flatmap(
                         fun(X) -> expand_riscv_feat(normalize_riscv_feat(X)) end,
                         HwprobeList
                     )
                 ),
-                HwcapFeats = decode_linux_riscv_hwcap(maps:get(linux_hwcap, Raw, 0)),
-                %% Suppress profile inference when only AT_HWCAP single-letter bits
-                %% are available (AT_HWCAP cannot report mandatory Z* profile extensions).
-                {lists:usort(HwprobeFeats ++ HwcapFeats), [], HwprobeFeats =/= []};
+                HwprobeFeats1 =
+                    case maps:get(riscv_hwprobe_ima_ext_0, Raw, undefined) of
+                        false -> [F || F <- HwprobeFeats0, F =/= supm];
+                        _ -> HwprobeFeats0
+                    end,
+                HwprobeGated = gate_riscv_vector(lists:usort(HwprobeFeats1), Raw),
+                HwcapFeats = gate_riscv_vector(
+                    lists:usort(decode_linux_riscv_hwcap(maps:get(linux_hwcap, Raw, 0))),
+                    Raw
+                ),
+                %% Suppress profile inference unless hwprobe contributed at least one
+                %% surviving extension beyond AT_HWCAP (or AT_HWCAP was absent).
+                Allow = (HwprobeGated -- HwcapFeats) =/= [],
+                {lists:usort(HwprobeGated ++ HwcapFeats), [], Allow};
             _ ->
                 Parsed = [parse_riscv_isa(S) || S <- IsaStrs],
                 StdLists = [S || {S, _} <- Parsed],
@@ -839,7 +849,8 @@ decode_linux_riscv_hwcap(Hw) when is_integer(Hw), Hw > 0 ->
 decode_linux_riscv_hwcap(_) ->
     [].
 
-normalize_riscv_feat(F) when is_atom(F) -> F;
+normalize_riscv_feat(F) when is_atom(F) ->
+    normalize_riscv_feat(atom_to_binary(F, utf8));
 normalize_riscv_feat(Bin) when is_binary(Bin) ->
     case binary_to_list(ascii_lowercase(Bin)) of
         "rvi" -> rvi;

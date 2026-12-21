@@ -1699,10 +1699,10 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ?assertEqual(ExpectedB, maps:get(features, maps:get(isa, TopoProcB))),
     ?assertEqual(ExpectedB, maps:get(features, maps:get(isa, TopoHwprobeB))),
 
-    %% 4. All 9 newly added Linux hwprobe.h UAPI extensions decode cleanly (RV32-only zilsd/zclsd
-    %%    on riscv32 without RV64-only supm; supm on riscv64 via _ssnpm, _supm, and hwprobe).
+    %% 4. RV32-only zilsd/zclsd and newly added Linux hwprobe.h UAPI extensions decode cleanly
+    %%    (RV32 strips RV64-only supm; RV64 grants supm only via explicit _supm or hwprobe).
     NewEightRv32 = [zclsd, ziccamoa, ziccif, zicclsm, ziccrse, zicfilp, zicfiss, zilsd],
-    ProcNewRv32 = <<"processor\t: 0\nmmu\t\t: sv32\nisa\t\t: rv32imafdc_ssnpm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>,
+    ProcNewRv32 = <<"processor\t: 0\nisa\t\t: rv32imafdc_ssnpm_zilsd_zclsd_zicfilp_zicfiss_zicclsm_ziccamoa_ziccif_ziccrse\n">>,
     TopoNewProc = silico_cpu:normalize_raw(#{
         os => linux, arch => riscv32, endian => little, ptr_bits => 32,
         linux_cpus => Cpu0,
@@ -1749,14 +1749,50 @@ linux_riscv_rvv_hwcap_gating_and_hwprobe_ext_test() ->
     ),
     ?assert(silico_cpu:has_feature(TopoRv64StripProc, zba)),
     ?assert(silico_cpu:has_feature(TopoRv64StripHwprobe, zba)),
-    %% RV32-only hwprobe noise must not unlock AT_HWCAP-only profile inference on riscv64.
+    %% RV32-only noise, gated-out vector features, unrecognized atoms, or base-only hwprobe
+    %% matching AT_HWCAP must not unlock profile inference on riscv64 fallback.
     TopoRv64OnlyRv32Hwprobe = silico_cpu:normalize_raw(#{
         os => linux, arch => riscv64, endian => little, ptr_bits => 64,
         linux_hwcap => 16#112d,
         riscv_hwprobe_features => [<<"zcf">>, <<"zilsd">>, <<"zclsd">>],
         linux_cpus => Cpu0
     }, nif),
-    ?assertNot(maps:is_key(profile, maps:get(isa, TopoRv64OnlyRv32Hwprobe))).
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoRv64OnlyRv32Hwprobe))),
+
+    TopoRv64GatedVecHwprobe = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112d,
+        riscv_hwprobe_features => [<<"v1_0">>, <<"zvbb">>, v, bogus, ssnpm, smnpm],
+        linux_cpus => Cpu0
+    }, nif),
+    ?assertEqual([rva, rvc, rvd, rvf, rvi, rvm], maps:get(features, maps:get(isa, TopoRv64GatedVecHwprobe))),
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoRv64GatedVecHwprobe))),
+
+    TopoRv64BaseOnlyHwprobe = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        linux_hwcap => 16#112d,
+        riscv_hwprobe_features => [<<"rvi">>, <<"rvm">>, <<"rva">>, <<"rvf">>, <<"rvd">>, <<"rvc">>],
+        linux_cpus => Cpu0
+    }, nif),
+    ?assertEqual([rva, rvc, rvd, rvf, rvi, rvm], maps:get(features, maps:get(isa, TopoRv64BaseOnlyHwprobe))),
+    ?assertNot(maps:is_key(profile, maps:get(isa, TopoRv64BaseOnlyHwprobe))),
+
+    %% Atom features in hwprobe canonicalize identically to binaries and respect ima_ext_0 => false.
+    TopoRv32AtomFilter = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv32, endian => little, ptr_bits => 32,
+        linux_hwcap => 16#112d,
+        riscv_hwprobe_features => [rvi, ssnpm, smnpm, supm, v, bogus],
+        linux_cpus => Cpu0
+    }, nif),
+    ?assertEqual([rva, rvc, rvd, rvf, rvi, rvm], maps:get(features, maps:get(isa, TopoRv32AtomFilter))),
+
+    TopoImaExt0False = silico_cpu:normalize_raw(#{
+        os => linux, arch => riscv64, endian => little, ptr_bits => 64,
+        riscv_hwprobe_ima_ext_0 => false,
+        riscv_hwprobe_features => [<<"rvi">>, <<"supm">>],
+        linux_cpus => Cpu0
+    }, nif),
+    ?assertNot(silico_cpu:has_feature(TopoImaExt0False, supm)).
 
 linux_riscv_marchid_hart_pairing_dt_hex_and_cache_edge_cases_test() ->
     %% 1. Arch-aware commercial marchid & global open-source marchid (CVA6).

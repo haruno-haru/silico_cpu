@@ -53,10 +53,12 @@ defmodule Silico.CPU.Types do
     `arch_prctl(ARCH_REQ_XCOMP_PERM)`. On Linux RISC-V, vector features (`v1_0`, `zv*`,
     `zve*`) are gated fail-closed on process-wide `AT_HWCAP` bit 21
     (`COMPAT_HWCAP_ISA_V`), avoiding VM-wide caching of per-thread
-    `prctl(PR_RISCV_V_GET_CONTROL)` state, userspace pointer masking (`supm`) requires
-    authoritative `SYS_riscv_hwprobe` `EXT_SUPM` (or an explicit `supm` token) rather
-    than kernel-gated `/proc/cpuinfo` `ssnpm`/`smnpm` hardware flags, and `AT_HWCAP`-only
-    fallback omits `profile`. Vendor-specific extensions are segregated into
+    `prctl(PR_RISCV_V_GET_CONTROL)` state. Userspace pointer masking (`supm`) is
+    kernel-gated by `CONFIG_RISCV_ISA_SUPM` independently of `/proc/cpuinfo`
+    `ssnpm`/`smnpm` flags, so it requires authoritative `SYS_riscv_hwprobe` `EXT_SUPM`
+    (or an explicit `supm` token when `IMA_EXT_0` is unavailable; authoritative
+    `IMA_EXT_0` without `EXT_SUPM` vetoes `supm`), and `AT_HWCAP`-only fallback omits
+    `profile`. Vendor-specific extensions are segregated into
     `vendor_extensions`, and vector width (`vlen_bits`) is kept separate from streaming
     matrix width (`sme_svl_bits`).
     """

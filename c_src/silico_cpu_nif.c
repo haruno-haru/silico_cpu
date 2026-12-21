@@ -1693,7 +1693,10 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     long ps = sysconf(_SC_PAGESIZE);
     if (ps > 0) map_put(env, &root, "page_size", enif_make_uint64(env, (uint64_t)ps));
 
-#if defined(_SC_LEVEL1_DCACHE_LINESIZE)
+#if defined(_SC_LEVEL1_DCACHE_LINESIZE) && !defined(__riscv)
+    /* On RISC-V glibc, sysconf(_SC_LEVEL1_DCACHE_LINESIZE) reads auxv AT_L1D_CACHEGEOMETRY,
+       which belongs in auxv_cache_line_size (behind sysfs coherency_line_size) to match
+       musl and pure_erlang precedence. */
     long cls = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
     if (cls > 0) {
         map_put(env, &root, "cache_line_size", enif_make_uint64(env, (uint64_t)cls));
