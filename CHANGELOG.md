@@ -2,6 +2,12 @@
 
 All notable changes to `silico_cpu` are documented in this file.
 
+## [0.1.5] - 2026-12-24
+
+### Added
+- ARM64 `MIDR_EL1` implementer vendor inference (`infer_arm_vendor/3`, `decode_arm_implementer/1`, `decode_midr_vendor/1`) prioritizing ranked online CPUs when explicit OS vendor strings are absent.
+- NVIDIA ARM64 `MIDR_EL1` implementer `0x4E` decoding (`Denver`, `Denver 2`, `Carmel`) for Jetson SoCs with full C NIF and `pure_erlang` parity.
+
 ## [0.1.4] - 2026-12-21
 
 ### Added
