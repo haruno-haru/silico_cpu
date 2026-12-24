@@ -187,6 +187,10 @@ defmodule Silico.CPUTest do
       if pure_topo.probe.method == :pure_erlang do
         assert nif_topo.logical_cpus == pure_topo.logical_cpus
         assert nif_topo.physical_cores == pure_topo.physical_cores
+        assert nif_topo.host.vendor == pure_topo.host.vendor
+
+        assert Enum.map(nif_topo.perf_levels, & &1.microarch) ==
+                 Enum.map(pure_topo.perf_levels, & &1.microarch)
 
         if nif_topo.host.arch in [:riscv64, :riscv32] do
           assert MapSet.subset?(
@@ -346,5 +350,114 @@ defmodule Silico.CPUTest do
     assert hwprobe_fallback.isa.profile == "rva20u64"
     assert CPU.has_feature?(hwprobe_fallback, :zba)
     assert CPU.has_feature?(hwprobe_fallback, :zbb)
+  end
+
+  test "decodes NVIDIA ARM64 MIDR vendor and microarchitecture (Denver, Denver 2, Carmel)" do
+    carmel_raw = %{
+      os: :linux,
+      arch: :aarch64,
+      endian: :little,
+      ptr_bits: 64,
+      page_size: 4096,
+      linux_hwcap: 0x117FB,
+      linux_hwcap2: 0,
+      proc_cpuinfo: """
+      processor\t: 0
+      model name\t: ARMv8 Processor rev 0 (v8l)
+      Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm dcpop
+      CPU implementer\t: 0x4e
+      CPU architecture: 8
+      CPU variant\t: 0x0
+      CPU part\t: 0x004
+      CPU revision\t: 0
+      """,
+      linux_cpus: [
+        %{
+          id: 0,
+          online: true,
+          schedulable: true,
+          package_id: 0,
+          die_id: 0,
+          core_id: 0,
+          thread_siblings: [0],
+          capacity: 1024,
+          min_freq_khz: 115_200,
+          max_freq_khz: 2_265_600,
+          related_cpus: [0],
+          midr: 0x4E0F0040,
+          caches: [
+            %{
+              level: 1,
+              type: "Data",
+              size_str: "64K",
+              line_size_bytes: 64,
+              shared_cpu_ids: [0]
+            },
+            %{
+              level: 1,
+              type: "Instruction",
+              size_str: "128K",
+              line_size_bytes: 64,
+              shared_cpu_ids: [0]
+            },
+            %{
+              level: 2,
+              type: "Unified",
+              size_str: "2048K",
+              line_size_bytes: 64,
+              shared_cpu_ids: [0]
+            }
+          ]
+        }
+      ],
+      affinity_cpu_ids: [0]
+    }
+
+    nif_topo = :silico_cpu.normalize_raw(carmel_raw, :nif) |> CPU.from_erlang()
+    pure_topo = :silico_cpu.normalize_raw(carmel_raw, :pure_erlang) |> CPU.from_erlang()
+
+    for topo <- [nif_topo, pure_topo] do
+      assert topo.host.vendor == "NVIDIA"
+      assert [%PerfLevel{microarch: "Carmel", role: :homogeneous}] = topo.perf_levels
+      assert [%LogicalCPU{midr: 0x4E0F0040, microarch: "Carmel"}] = topo.cpus
+      assert {:ok, caps} = CPU.capabilities(topo)
+      assert caps["cpu.vendor"] == "NVIDIA"
+    end
+
+    for {midr, part_hex, expected_microarch} <- [
+          {0x4E0F0000, "0x000", "Denver"},
+          {0x4E0F0030, "0x003", "Denver 2"},
+          {0x4E0F0040, "0x004", "Carmel"}
+        ] do
+      assert :silico_cpu_normalize.decode_midr(midr) == expected_microarch
+      assert :silico_cpu_normalize.decode_midr_vendor(midr) == "NVIDIA"
+
+      from_proc =
+        :silico_cpu.normalize_raw(
+          %{
+            os: :linux,
+            arch: :aarch64,
+            endian: :little,
+            ptr_bits: 64,
+            proc_cpuinfo: "processor\t: 0\nCPU implementer\t: 0x4e\nCPU part\t: #{part_hex}\n",
+            linux_cpus: [
+              %{
+                id: 0,
+                online: true,
+                schedulable: true,
+                package_id: 0,
+                die_id: 0,
+                core_id: 0,
+                caches: []
+              }
+            ]
+          },
+          :pure_erlang
+        )
+        |> CPU.from_erlang()
+
+      assert from_proc.host.vendor == "NVIDIA"
+      assert [%PerfLevel{microarch: ^expected_microarch}] = from_proc.perf_levels
+    end
   end
 end

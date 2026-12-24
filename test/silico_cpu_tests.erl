@@ -2190,10 +2190,130 @@ midr_and_size_helpers_test() ->
     ?assertEqual(<<"Cortex-A720">>, silico_cpu_normalize:decode_midr(16#410fd811)),
     ?assertEqual(<<"Cortex-A520">>, silico_cpu_normalize:decode_midr(16#410fd801)),
     ?assertEqual(<<"Cortex-A76">>, silico_cpu_normalize:decode_midr(16#414fd0b0)),
+    ?assertEqual(<<"Denver">>, silico_cpu_normalize:decode_midr(16#4e0f0000)),
+    ?assertEqual(<<"Denver">>, silico_cpu_normalize:decode_midr(16#4e000000)),
+    ?assertEqual(<<"Denver 2">>, silico_cpu_normalize:decode_midr(16#4e0f0030)),
+    ?assertEqual(<<"Carmel">>, silico_cpu_normalize:decode_midr(16#4e0f0040)),
     ?assertEqual(undefined, silico_cpu_normalize:decode_midr(16#61000230)),
+    ?assertEqual(<<"NVIDIA">>, silico_cpu_normalize:decode_midr_vendor(16#4e0f0040)),
+    ?assertEqual(<<"NVIDIA">>, silico_cpu_normalize:decode_midr_vendor(16#4e0f0030)),
+    ?assertEqual(<<"NVIDIA">>, silico_cpu_normalize:decode_midr_vendor(16#4e0f0000)),
+    ?assertEqual(<<"ARM">>, silico_cpu_normalize:decode_midr_vendor(16#410fd811)),
+    ?assertEqual(<<"Qualcomm">>, silico_cpu_normalize:decode_midr_vendor(16#51000010)),
+    ?assertEqual(<<"Ampere">>, silico_cpu_normalize:decode_midr_vendor(16#c00fac30)),
+    ?assertEqual(<<"NVIDIA">>, silico_cpu_normalize:decode_arm_implementer(16#4e)),
+    ?assertEqual(undefined, silico_cpu_normalize:decode_arm_implementer(16#00)),
+    ?assertEqual(undefined, silico_cpu_normalize:decode_midr_vendor(0)),
     ?assertEqual(65536, silico_cpu_normalize:parse_size_bytes(<<"64K">>)),
     ?assertEqual(16777216, silico_cpu_normalize:parse_size_bytes(<<"16M">>)),
     ?assertEqual([0, 1, 2, 3, 6, 7], silico_cpu_linux_pure:parse_cpulist("0-3,6-7")).
+
+linux_arm64_nvidia_midr_vendor_and_microarch_test() ->
+    %% 1. Homogeneous 8-core NVIDIA Carmel (midr = 0x4e0f0040) with strict NIF / pure_erlang parity.
+    MakeCarmel = fun(Id) ->
+        PairStart = (Id div 2) * 2,
+        #{
+            id => Id, online => true, schedulable => true,
+            package_id => Id div 2, die_id => 0, core_id => Id rem 2,
+            thread_siblings => [Id], capacity => 1024,
+            min_freq_khz => 115200, max_freq_khz => 2265600,
+            related_cpus => lists:seq(0, 7), midr => 16#4e0f0040,
+            caches => [
+                #{level => 1, type => <<"Data">>, size_str => <<"64K">>, line_size_bytes => 64, shared_cpu_ids => [Id]},
+                #{level => 1, type => <<"Instruction">>, size_str => <<"128K">>, line_size_bytes => 64, shared_cpu_ids => [Id]},
+                #{level => 2, type => <<"Unified">>, size_str => <<"2048K">>, line_size_bytes => 64, shared_cpu_ids => [PairStart, PairStart + 1]},
+                #{level => 3, type => <<"Unified">>, size_str => <<"4096K">>, line_size_bytes => 64, shared_cpu_ids => lists:seq(0, 7)}
+            ]
+        }
+    end,
+    ProcCarmel = iolist_to_binary([
+        io_lib:format(
+            "processor\t: ~B\n"
+            "model name\t: ARMv8 Processor rev 0 (v8l)\n"
+            "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm dcpop\n"
+            "CPU implementer\t: 0x4e\n"
+            "CPU architecture: 8\n"
+            "CPU variant\t: 0x0\n"
+            "CPU part\t: 0x004\n"
+            "CPU revision\t: 0\n\n",
+            [Id]
+        )
+        || Id <- lists:seq(0, 7)
+    ]),
+    RawCarmel = #{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        page_size => 4096,
+        linux_hwcap => 16#117fb,
+        linux_hwcap2 => 0,
+        linux_cpus => [MakeCarmel(Id) || Id <- lists:seq(0, 7)],
+        affinity_cpu_ids => lists:seq(0, 7),
+        proc_cpuinfo => ProcCarmel
+    },
+    TopoNif = silico_cpu:normalize_raw(RawCarmel, nif),
+    TopoPure = silico_cpu:normalize_raw(RawCarmel, pure_erlang),
+    ?assertEqual(maps:remove(probe, TopoPure), maps:remove(probe, TopoNif)),
+    ?assertEqual(<<"NVIDIA">>, maps:get(vendor, maps:get(host, TopoNif))),
+    ?assertEqual(<<"ARMv8 Processor rev 0 (v8l)">>, maps:get(brand, maps:get(host, TopoNif))),
+    [Pl0] = maps:get(perf_levels, maps:get(topology, TopoNif)),
+    ?assertEqual(homogeneous, maps:get(role, Pl0)),
+    ?assertEqual(<<"Carmel">>, maps:get(microarch, Pl0)),
+    ?assert(lists:all(fun(C) -> maps:get(microarch, C) =:= <<"Carmel">> end, maps:get(cpus, maps:get(topology, TopoNif)))),
+    {ok, Caps} = silico_cpu:capabilities(TopoNif),
+    ?assertEqual(<<"NVIDIA">>, maps:get(<<"cpu.vendor">>, Caps)),
+
+    %% 2. /proc/cpuinfo fallback without sysfs midr_el1 for Denver (0x000) and Denver 2 (0x003).
+    CheckProcOnly = fun(PartHex, ExpectedMicroarch) ->
+        ProcBin = iolist_to_binary([
+            "processor\t: 0\n"
+            "Features\t: fp asimd aes pmull sha1 sha2 crc32\n"
+            "CPU implementer\t: 0x4e\n"
+            "CPU part\t: ", PartHex, "\n"
+        ]),
+        Topo = silico_cpu:normalize_raw(#{
+            os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+            linux_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => 0, caches => []}],
+            proc_cpuinfo => ProcBin
+        }, pure_erlang),
+        ?assertEqual(<<"NVIDIA">>, maps:get(vendor, maps:get(host, Topo))),
+        [Pl] = maps:get(perf_levels, maps:get(topology, Topo)),
+        ?assertEqual(ExpectedMicroarch, maps:get(microarch, Pl))
+    end,
+    CheckProcOnly("0x000", <<"Denver">>),
+    CheckProcOnly("0x003", <<"Denver 2">>),
+    CheckProcOnly("0x004", <<"Carmel">>),
+
+    %% 3. Heterogeneous Denver 2 (rank 0) + Cortex-A57 (rank 1) resolves vendor from fastest tier.
+    TopoHybrid = silico_cpu:normalize_raw(#{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        linux_cpus => [
+            #{id => 0, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => 0,
+              capacity => 768, max_freq_khz => 2035200, related_cpus => [0, 3], midr => 16#411fd073, caches => []},
+            #{id => 1, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => 1,
+              capacity => 1024, max_freq_khz => 2035200, related_cpus => [1, 2], midr => 16#4e0f0030, caches => []},
+            #{id => 2, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => 2,
+              capacity => 1024, max_freq_khz => 2035200, related_cpus => [1, 2], midr => 16#4e0f0030, caches => []},
+            #{id => 3, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => 3,
+              capacity => 768, max_freq_khz => 2035200, related_cpus => [0, 3], midr => 16#411fd073, caches => []}
+        ],
+        affinity_cpu_ids => [0, 1, 2, 3]
+    }, nif),
+    ?assertEqual(<<"NVIDIA">>, maps:get(vendor, maps:get(host, TopoHybrid))),
+    [HybridP0, HybridP1] = maps:get(perf_levels, maps:get(topology, TopoHybrid)),
+    ?assertEqual(<<"Denver 2">>, maps:get(microarch, HybridP0)),
+    ?assertEqual(<<"Cortex-A57">>, maps:get(microarch, HybridP1)),
+
+    %% 4. Offline CPU MIDR must not override online CPU vendor; explicit raw vendor takes precedence.
+    TopoOffline = silico_cpu:normalize_raw(#{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        linux_cpus => [
+            #{id => 0, online => false, schedulable => false, midr => 16#4e0f0040, caches => []},
+            #{id => 1, online => true, schedulable => true, package_id => 0, die_id => 0, core_id => 1, midr => 16#414fd0b0, caches => []}
+        ]
+    }, pure_erlang),
+    ?assertEqual(<<"ARM">>, maps:get(vendor, maps:get(host, TopoOffline))),
+
+    TopoExplicitVendor = silico_cpu:normalize_raw(RawCarmel#{vendor => <<"CustomVendor">>}, nif),
+    ?assertEqual(<<"CustomVendor">>, maps:get(vendor, maps:get(host, TopoExplicitVendor))).
 
 stdlib_json_encodable_test() ->
     %% Normalized Erlang maps contain only JSON-encodable terms and omit undefined keys

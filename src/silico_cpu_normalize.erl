@@ -6,6 +6,8 @@
     beam_sct/1,
     format_topology/1,
     decode_midr/1,
+    decode_midr_vendor/1,
+    decode_arm_implementer/1,
     decode_riscv_mvendorid/1,
     decode_riscv_microarch/3,
     decode_riscv_microarch/4,
@@ -57,6 +59,8 @@ build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
         case {Vendor0, Arch} of
             {V, _} when is_binary(V), byte_size(V) > 0 ->
                 V;
+            {_, A} when A =:= aarch64; A =:= arm ->
+                infer_arm_vendor(Raw, ProcInfo, Topo);
             {_, R2} when R2 =:= riscv64; R2 =:= riscv32 ->
                 infer_riscv_vendor(Raw, ProcInfo);
             _ ->
@@ -73,6 +77,61 @@ build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
     case maps:get(libc_abi, Raw, undefined) of
         Abi when is_binary(Abi), byte_size(Abi) > 0 -> Base#{libc_abi => Abi};
         _ -> Base
+    end.
+
+infer_arm_vendor(Raw, ProcInfo, Topo) ->
+    OnlineCpus = ordered_online_cpus(Topo),
+    PerCpu = maps:get(per_cpu, ProcInfo, #{}),
+    FromTopo = first_defined([
+        cpu_arm_vendor(C, PerCpu)
+        || C <- OnlineCpus
+    ]),
+    case FromTopo of
+        V when is_binary(V), byte_size(V) > 0 ->
+            V;
+        _ ->
+            case maps:get(linux_cpus, Raw, []) of
+                [] ->
+                    first_defined([
+                        decode_arm_implementer(Impl)
+                        || {_ProcId, Impl} <- maps:get(arm_implementers, ProcInfo, [])
+                    ]);
+                _ ->
+                    undefined
+            end
+    end.
+
+ordered_online_cpus(Topo) ->
+    OnlineCpus = [C || C <- maps:get(cpus, Topo, []), maps:get(online, C, true)],
+    CpuById = maps:from_list([{maps:get(id, C), C} || C <- OnlineCpus]),
+    RankedIds = [
+        Id
+        || Pl <- maps:get(perf_levels, Topo, []),
+           Id <- maps:get(cpu_ids, Pl, [])
+    ],
+    {RankedCpusRev, Seen} = lists:foldl(
+        fun(Id, {Acc, SeenSet}) ->
+            case not sets:is_element(Id, SeenSet) andalso maps:is_key(Id, CpuById) of
+                true -> {[maps:get(Id, CpuById) | Acc], sets:add_element(Id, SeenSet)};
+                false -> {Acc, SeenSet}
+            end
+        end,
+        {[], sets:new()},
+        RankedIds
+    ),
+    Remaining = [C || C <- OnlineCpus, not sets:is_element(maps:get(id, C), Seen)],
+    lists:reverse(RankedCpusRev) ++ Remaining.
+
+cpu_arm_vendor(Cpu, PerCpu) ->
+    case maps:get(midr, Cpu, undefined) of
+        Midr when is_integer(Midr), Midr > 0 ->
+            decode_midr_vendor(Midr);
+        _ ->
+            PInfo = maps:get(maps:get(id, Cpu), PerCpu, #{}),
+            first_defined([
+                decode_midr_vendor(maps:get(midr, PInfo, undefined)),
+                decode_arm_implementer(maps:get(arm_implementer, PInfo, undefined))
+            ])
     end.
 
 online_proc_riscv_harts(Raw, ProcInfo) ->
@@ -2569,12 +2628,12 @@ fmt_range(A, B) -> integer_to_list(A) ++ "-" ++ integer_to_list(B).
 %% ---------------- /proc/cpuinfo Parser ----------------
 
 parse_proc_cpuinfo(<<>>) ->
-    #{per_cpu => #{}, common_features => [], riscv_isas => [], riscv_harts => []};
+    #{per_cpu => #{}, common_features => [], riscv_isas => [], riscv_harts => [], arm_implementers => []};
 parse_proc_cpuinfo(Bin) ->
     NormBin = binary:replace(Bin, <<"\r\n">>, <<"\n">>, [global]),
     Blocks = binary:split(NormBin, <<"\n\n">>, [global, trim_all]),
-    {PerCpu, FeatLists, Brand, Vendor, RiscvIsas, RiscvHarts} = lists:foldl(
-        fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc, HAcc}) ->
+    {PerCpu, FeatLists, Brand, Vendor, RiscvIsas, RiscvHarts, ArmImpls} = lists:foldl(
+        fun(Block, {PAcc, FAcc, BAcc, VAcc, RAcc, HAcc, AAcc}) ->
             KV = parse_cpuinfo_block(Block),
             ProcId = parse_opt_int(maps:get(<<"processor">>, KV, undefined)),
             Brand1 = first_bin(BAcc, sanitize_utf8_bin(maps:get(<<"model name">>, KV, maps:get(<<"hardware">>, KV, undefined)))),
@@ -2611,13 +2670,25 @@ parse_proc_cpuinfo(Bin) ->
                 end,
             Impl = parse_opt_hex(maps:get(<<"cpu implementer">>, KV, undefined)),
             Part = parse_opt_hex(maps:get(<<"cpu part">>, KV, undefined)),
+            ValidImpl =
+                case Impl of
+                    I0 when is_integer(I0), I0 > 0, I0 =< 16#ff -> I0;
+                    _ -> undefined
+                end,
+            AAcc1 =
+                case ValidImpl of
+                    undefined -> AAcc;
+                    I1 -> [{ProcId, I1} | AAcc]
+                end,
             PAcc1 =
                 case ProcId of
                     Id when is_integer(Id) ->
                         Info0 =
-                            case {Impl, Part} of
-                                {I, P} when is_integer(I), is_integer(P) ->
-                                    #{midr => (I bsl 24) bor (P bsl 4)};
+                            case {ValidImpl, Part} of
+                                {I, P} when is_integer(I), is_integer(P), P >= 0, P =< 16#fff ->
+                                    #{midr => (I bsl 24) bor (P bsl 4), arm_implementer => I};
+                                {I, _} when is_integer(I) ->
+                                    #{arm_implementer => I};
                                 _ ->
                                     #{}
                             end,
@@ -2627,9 +2698,9 @@ parse_proc_cpuinfo(Bin) ->
                     _ ->
                         PAcc
                 end,
-            {PAcc1, FAcc1, Brand1, Vendor1, Riscv1, HAcc1}
+            {PAcc1, FAcc1, Brand1, Vendor1, Riscv1, HAcc1, AAcc1}
         end,
-        {#{}, [], undefined, undefined, [], []},
+        {#{}, [], undefined, undefined, [], [], []},
         Blocks
     ),
     CommonFeats = intersect_lists(FeatLists),
@@ -2639,7 +2710,8 @@ parse_proc_cpuinfo(Bin) ->
         brand => Brand,
         vendor => Vendor,
         riscv_isas => lists:reverse(RiscvIsas),
-        riscv_harts => lists:reverse(RiscvHarts)
+        riscv_harts => lists:reverse(RiscvHarts),
+        arm_implementers => lists:reverse(ArmImpls)
     }.
 
 parse_cpuinfo_block(Block) ->
@@ -2676,6 +2748,31 @@ decode_midr(Midr) when is_integer(Midr), Midr > 0 ->
 decode_midr(_) ->
     undefined.
 
+-spec decode_midr_vendor(non_neg_integer() | undefined) -> binary() | undefined.
+decode_midr_vendor(Midr) when is_integer(Midr), Midr > 0 ->
+    decode_arm_implementer((Midr bsr 24) band 16#FF);
+decode_midr_vendor(_) ->
+    undefined.
+
+%% Verified against ARM Architecture Reference Manual MIDR_EL1 Implementer IDs
+%% and Linux kernel arch/arm64/include/asm/cputype.h.
+-spec decode_arm_implementer(non_neg_integer() | undefined) -> binary() | undefined.
+decode_arm_implementer(16#41) -> <<"ARM">>;
+decode_arm_implementer(16#42) -> <<"Broadcom">>;
+decode_arm_implementer(16#43) -> <<"Cavium">>;
+decode_arm_implementer(16#46) -> <<"Fujitsu">>;
+decode_arm_implementer(16#48) -> <<"HiSilicon">>;
+decode_arm_implementer(16#4e) -> <<"NVIDIA">>;
+decode_arm_implementer(16#50) -> <<"Applied Micro">>;
+decode_arm_implementer(16#51) -> <<"Qualcomm">>;
+decode_arm_implementer(16#53) -> <<"Samsung">>;
+decode_arm_implementer(16#56) -> <<"Marvell">>;
+decode_arm_implementer(16#61) -> <<"Apple">>;
+decode_arm_implementer(16#6d) -> <<"Microsoft">>;
+decode_arm_implementer(16#70) -> <<"Phytium">>;
+decode_arm_implementer(16#c0) -> <<"Ampere">>;
+decode_arm_implementer(_) -> undefined.
+
 decode_arm_part(16#41, 16#d03) -> <<"Cortex-A53">>;
 decode_arm_part(16#41, 16#d04) -> <<"Cortex-A35">>;
 decode_arm_part(16#41, 16#d05) -> <<"Cortex-A55">>;
@@ -2705,6 +2802,9 @@ decode_arm_part(16#41, 16#d84) -> <<"Neoverse-V3">>;
 decode_arm_part(16#41, 16#d85) -> <<"Cortex-X925">>;
 decode_arm_part(16#41, 16#d87) -> <<"Cortex-A725">>;
 decode_arm_part(16#41, 16#d8e) -> <<"Neoverse-N3">>;
+decode_arm_part(16#4e, 16#000) -> <<"Denver">>;
+decode_arm_part(16#4e, 16#003) -> <<"Denver 2">>;
+decode_arm_part(16#4e, 16#004) -> <<"Carmel">>;
 decode_arm_part(16#51, 16#001) -> <<"Qualcomm Oryon">>;
 decode_arm_part(16#c0, 16#ac3) -> <<"AmpereOne">>;
 decode_arm_part(16#c0, 16#ac4) -> <<"AmpereOne-M">>;
