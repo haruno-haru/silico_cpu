@@ -146,7 +146,8 @@ to_isa(I) ->
         [atom_bin(F) || F <- maps:get(features, I, [])],
         maps:get(vendor_extensions, I, []),
         opt(maps:get(vlen_bits, I, undefined)),
-        opt(maps:get(sme_svl_bits, I, undefined))}.
+        opt(maps:get(sme_svl_bits, I, undefined)),
+        opt(maps:get(cntfrq_hz, I, undefined))}.
 
 to_perf_level(P) ->
     Role = case maps:get(role, P, homogeneous) of

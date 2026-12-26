@@ -337,7 +337,7 @@ pub fn inspect() {
 
 - **Performance tiers (`perf_levels`)**: ranked fastest-first (`rank: 0` is fastest), grouped by hardware core class rather than per-core boost jitter.
 - **Clusters, caches, and clock domains (`clusters`, `caches`, `clock_domains`)**: `IOKit` sub-clusters and `pmgr` DVFS clock domains on macOS; Linux `sysfs` topology clusters, DVFS `related_cpus` domains, and shared caches.
-- **ISA (`isa`)**: cumulative architecture `profile`, cross-core safe `features`, separate `vendor_extensions`, SIMD width (`vlen_bits`), and SME streaming width (`sme_svl_bits`).
+- **ISA (`isa`)**: cumulative architecture `profile`, cross-core safe `features`, separate `vendor_extensions`, SIMD width (`vlen_bits`), SME streaming width (`sme_svl_bits`), and ARM64 generic timer frequency (`cntfrq_hz`).
 - **Memory (`memory`)**: kernel page size, cache line size, and memory model (`weak` / `tso`).
 - **Affinity and quotas (`affinity`)**: schedulable process affinity CPUs intersected with online CPUs and `cpuset`, Linux cgroup v2/v1 CPU quota, OS scheduling model, and BEAM scheduler counts.
 - **Projections**: flat namespaced `capabilities/0,1` (`cpu.*`, `topology.*`, `mem.*`, `abi.*`) and Erlang `+sct` strings via `beam_sct/0,1`. Returned maps and Elixir structs are directly JSON-encodable (`Jason.encode!/1` when `:jason` is installed, Elixir 1.18+ `JSON.encode!/1`, and OTP 27+ `json:encode/1`).

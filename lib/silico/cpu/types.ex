@@ -59,17 +59,26 @@ defmodule Silico.CPU.Types do
     (or an explicit `supm` token when `IMA_EXT_0` is unavailable; authoritative
     `IMA_EXT_0` without `EXT_SUPM` vetoes `supm`), and `AT_HWCAP`-only fallback omits
     `profile`. Vendor-specific extensions are segregated into
-    `vendor_extensions`, and vector width (`vlen_bits`) is kept separate from streaming
-    matrix width (`sme_svl_bits`).
+    `vendor_extensions`, vector width (`vlen_bits`) is kept separate from streaming
+    matrix width (`sme_svl_bits`), and `cntfrq_hz` reports the ARM64 architectural
+    generic timer frequency (`CNTFRQ_EL0`) in Hz when available.
     """
-    defstruct [:profile, :vlen_bits, :sme_svl_bits, features: [], vendor_extensions: []]
+    defstruct [
+      :profile,
+      :vlen_bits,
+      :sme_svl_bits,
+      :cntfrq_hz,
+      features: [],
+      vendor_extensions: []
+    ]
 
     @type t :: %__MODULE__{
             profile: String.t() | nil,
             features: [atom()],
             vendor_extensions: [String.t()],
             vlen_bits: pos_integer() | nil,
-            sme_svl_bits: pos_integer() | nil
+            sme_svl_bits: pos_integer() | nil,
+            cntfrq_hz: pos_integer() | nil
           }
   end
 

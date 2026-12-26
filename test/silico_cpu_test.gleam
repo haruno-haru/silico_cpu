@@ -71,6 +71,7 @@ fn test_beam_fallback() {
   let assert MethodBeam = topo.probe.method
   let assert Virtual = topo.affinity.scheduling_model
   let assert Error(Nil) = topo.host.brand
+  let assert Error(Nil) = topo.isa.cntfrq_hz
   let assert True = topo.logical_cpus >= 1
   Nil
 }

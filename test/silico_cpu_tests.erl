@@ -2315,6 +2315,202 @@ linux_arm64_nvidia_midr_vendor_and_microarch_test() ->
     TopoExplicitVendor = silico_cpu:normalize_raw(RawCarmel#{vendor => <<"CustomVendor">>}, nif),
     ?assertEqual(<<"CustomVendor">>, maps:get(vendor, maps:get(host, TopoExplicitVendor))).
 
+arm64_cntfrq_hz_and_dt_clock_frequency_test() ->
+    %% 1. Live ARM64 NIF host exposes positive cntfrq_hz (e.g. 24 MHz, 54 MHz, 1 GHz)
+    {ok, LiveTopo} = silico_cpu:topology(),
+    LiveHost = maps:get(host, LiveTopo),
+    LiveIsa = maps:get(isa, LiveTopo),
+    LiveMethod = maps:get(method, maps:get(probe, LiveTopo)),
+    case {maps:get(arch, LiveHost), LiveMethod} of
+        {aarch64, nif} ->
+            Freq = maps:get(cntfrq_hz, LiveIsa),
+            ?assert(is_integer(Freq) andalso Freq > 0),
+            {ok, LiveCaps} = silico_cpu:capabilities(LiveTopo),
+            ?assertEqual(Freq, maps:get(<<"cpu.cntfrq_hz">>, LiveCaps)),
+            {ok, LiveSummary} = silico_cpu:format_topology(LiveTopo),
+            ?assert(binary:match(LiveSummary, <<"cntfrq=">>) =/= nomatch);
+        _ ->
+            ok
+    end,
+
+    %% 2. Fixture normalization, capabilities, formatting, and JSON encoding across ARM64 frequencies
+    MakeArmRaw = fun(FreqOpt) ->
+        Base = #{
+            os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+            page_size => 4096,
+            linux_hwcap => (1 bsl 1),
+            linux_hwcap2 => 0,
+            beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
+        },
+        case FreqOpt of
+            undefined -> Base;
+            F -> Base#{cntfrq_hz => F}
+        end
+    end,
+    lists:foreach(
+        fun({Freq, ExpectedFmt}) ->
+            Topo = silico_cpu:normalize_raw(MakeArmRaw(Freq), nif),
+            ?assertEqual(Freq, maps:get(cntfrq_hz, maps:get(isa, Topo))),
+            {ok, Caps} = silico_cpu:capabilities(Topo),
+            ?assertEqual(Freq, maps:get(<<"cpu.cntfrq_hz">>, Caps)),
+            {ok, Summary} = silico_cpu:format_topology(Topo),
+            ?assert(binary:match(Summary, ExpectedFmt) =/= nomatch),
+            case code:ensure_loaded(json) of
+                {module, json} ->
+                    Decoded = json:decode(iolist_to_binary(json:encode(Topo))),
+                    ?assertEqual(Freq, maps:get(<<"cntfrq_hz">>, maps:get(<<"isa">>, Decoded)));
+                _ ->
+                    ok
+            end
+        end,
+        [
+            {24000000, <<"cntfrq=24MHz">>},
+            {54000000, <<"cntfrq=54MHz">>},
+            {1000000000, <<"cntfrq=1000MHz">>},
+            {19200000, <<"cntfrq=19.20MHz">>}
+        ]
+    ),
+
+    %% 3. Omitted on zero/invalid values and on non-ARM64 architectures
+    TopoZero = silico_cpu:normalize_raw(MakeArmRaw(0), nif),
+    ?assertNot(maps:is_key(cntfrq_hz, maps:get(isa, TopoZero))),
+    TopoOmit = silico_cpu:normalize_raw(MakeArmRaw(undefined), pure_erlang),
+    ?assertNot(maps:is_key(cntfrq_hz, maps:get(isa, TopoOmit))),
+    TopoX86 = silico_cpu:normalize_raw(#{
+        os => linux, arch => x86_64, endian => little, ptr_bits => 64,
+        cntfrq_hz => 24000000,
+        beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
+    }, nif),
+    ?assertNot(maps:is_key(cntfrq_hz, maps:get(isa, TopoX86))),
+
+    %% 4. Device-tree big-endian clock-frequency parser (pure_erlang Linux fallback)
+    ?assertEqual({ok, 24000000}, silico_cpu_linux_pure:parse_dt_be_uint(<<24000000:32/unsigned-big>>)),
+    ?assertEqual({ok, 54000000}, silico_cpu_linux_pure:parse_dt_be_uint(<<54000000:32/unsigned-big>>)),
+    ?assertEqual({ok, 1000000000}, silico_cpu_linux_pure:parse_dt_be_uint(<<1000000000:64/unsigned-big>>)),
+    ?assertEqual(error, silico_cpu_linux_pure:parse_dt_be_uint(<<0:32/unsigned-big>>)),
+    ?assertEqual(error, silico_cpu_linux_pure:parse_dt_be_uint(<<1, 2, 3>>)),
+
+    %% 5. Darwin pure_erlang sysctl omits cntfrq_hz (hw.tbfrequency can diverge from CNTFRQ_EL0)
+    SampleTb = <<"hw.pagesize: 16384\nhw.logicalcpu: 4\nhw.physicalcpu: 4\nhw.tbfrequency: 24000000\n">>,
+    {ok, RawMacArm} = silico_cpu_darwin_pure:parse_sysctl_output(
+        SampleTb, #{arch => aarch64, endian => little, ptr_bits => 64}
+    ),
+    ?assertNot(maps:is_key(cntfrq_hz, RawMacArm)),
+
+    %% 6. Gleam FFI Isa record includes cntfrq_hz as 6th field (7-tuple)
+    {ok, BeamGleam} = silico_cpu_gleam_ffi:topology(beam),
+    GleamIsaBeam = element(5, BeamGleam),
+    ?assertEqual(isa, element(1, GleamIsaBeam)),
+    ?assertEqual(7, tuple_size(GleamIsaBeam)),
+    ?assertEqual({error, nil}, element(7, GleamIsaBeam)).
+
+android_soc_and_host_brand_normalization_test() ->
+    %% 1. Google Tensor GS101..GS501 normalization (case-insensitive & optional manufacturer)
+    lists:foreach(
+        fun({Mfr, Model, ExpectedBrand}) ->
+            ?assertEqual(
+                {ExpectedBrand, <<"Google">>},
+                silico_cpu_normalize:decode_android_soc(Mfr, Model)
+            )
+        end,
+        [
+            {<<"Google">>, <<"GS101">>, <<"Google Tensor">>},
+            {<<"Google">>, <<"GS201">>, <<"Google Tensor G2">>},
+            {<<"Google">>, <<"GS301">>, <<"Google Tensor G3">>},
+            {<<"google">>, <<"gs401">>, <<"Google Tensor G4">>},
+            {undefined, <<"GS501">>, <<"Google Tensor G5">>}
+        ]
+    ),
+
+    %% Non-Google manufacturer with GS201 is treated generically, not as Google Tensor
+    ?assertEqual(
+        {<<"Acme GS201">>, <<"Acme">>},
+        silico_cpu_normalize:decode_android_soc(<<"Acme">>, <<"GS201">>)
+    ),
+
+    %% 2. Generic manufacturer + model fallback, prefix dedup, and product model fallback
+    ?assertEqual(
+        {<<"Qualcomm SM8650">>, <<"Qualcomm">>},
+        silico_cpu_normalize:decode_android_soc(<<"Qualcomm">>, <<"SM8650">>, <<"Generic Handset">>)
+    ),
+    ?assertEqual(
+        {<<"MediaTek MT6989">>, <<"MediaTek">>},
+        silico_cpu_normalize:decode_android_soc(<<"MediaTek">>, <<"MediaTek MT6989">>, <<"Generic Handset">>)
+    ),
+    ?assertEqual(
+        {<<"MT6989">>, undefined},
+        silico_cpu_normalize:decode_android_soc(undefined, <<"MT6989">>, <<"Generic Handset">>)
+    ),
+    ?assertEqual(
+        {<<"Generic Handset">>, <<"Samsung">>},
+        silico_cpu_normalize:decode_android_soc(<<"Samsung">>, undefined, <<"Generic Handset">>)
+    ),
+    ?assertEqual(
+        {<<"Generic Handset">>, undefined},
+        silico_cpu_normalize:decode_android_soc(undefined, undefined, <<"Generic Handset">>)
+    ),
+    ?assertEqual(
+        {undefined, undefined},
+        silico_cpu_normalize:decode_android_soc(<<"  ">>, <<"\n">>, <<>>)
+    ),
+    %% Invalid UTF-8 is dropped cleanly so output stays JSON-encodable
+    ?assertEqual(
+        {<<"SM8650">>, undefined},
+        silico_cpu_normalize:decode_android_soc(<<16#ff, 16#fe>>, <<"SM8650">>, undefined)
+    ),
+
+    %% 3. Full Android ARM64 topology fixture with NIF / pure_erlang parity
+    MakeCpu = fun(Id, Cap, MaxF, Rel, Midr) ->
+        #{
+            id => Id, online => true, schedulable => true,
+            package_id => 0, die_id => 0, core_id => Id,
+            thread_siblings => [Id], capacity => Cap,
+            min_freq_khz => 300000, max_freq_khz => MaxF,
+            related_cpus => Rel, midr => Midr, caches => []
+        }
+    end,
+    AndroidRaw = #{
+        os => linux, arch => aarch64, endian => little, ptr_bits => 64,
+        page_size => 4096,
+        cntfrq_hz => 24576000,
+        android_product_model => <<"Generic Handset">>,
+        android_soc_manufacturer => <<"Google">>,
+        android_soc_model => <<"GS201">>,
+        linux_hwcap => (1 bsl 1) bor (1 bsl 8) bor (1 bsl 9) bor (1 bsl 20),
+        linux_hwcap2 => 0,
+        linux_cpus =>
+            [MakeCpu(I, 355, 1803000, [0, 1, 2, 3], 16#412fd050) || I <- [0, 1, 2, 3]] ++
+            [MakeCpu(I, 754, 2350000, [4, 5], 16#411fd411) || I <- [4, 5]] ++
+            [MakeCpu(I, 1024, 2850000, [6, 7], 16#411fd440) || I <- [6, 7]],
+        affinity_cpu_ids => lists:seq(0, 7)
+    },
+    TopoNif = silico_cpu:normalize_raw(AndroidRaw, nif),
+    TopoPure = silico_cpu:normalize_raw(AndroidRaw, pure_erlang),
+    ?assertEqual(maps:remove(probe, TopoPure), maps:remove(probe, TopoNif)),
+    ?assertEqual(<<"Google Tensor G2">>, maps:get(brand, maps:get(host, TopoNif))),
+    ?assertEqual(<<"Google">>, maps:get(vendor, maps:get(host, TopoNif))),
+    ?assertEqual(24576000, maps:get(cntfrq_hz, maps:get(isa, TopoNif))),
+    {ok, Caps} = silico_cpu:capabilities(TopoNif),
+    ?assertEqual(<<"Google Tensor G2">>, maps:get(<<"cpu.brand">>, Caps)),
+    ?assertEqual(<<"Google">>, maps:get(<<"cpu.vendor">>, Caps)),
+    ?assertEqual(24576000, maps:get(<<"cpu.cntfrq_hz">>, Caps)),
+
+    %% Explicit raw brand/vendor still takes precedence over Android props
+    TopoExplicit = silico_cpu:normalize_raw(
+        AndroidRaw#{brand => <<"Explicit Brand">>, vendor => <<"Explicit Vendor">>},
+        nif
+    ),
+    ?assertEqual(<<"Explicit Brand">>, maps:get(brand, maps:get(host, TopoExplicit))),
+    ?assertEqual(<<"Explicit Vendor">>, maps:get(vendor, maps:get(host, TopoExplicit))),
+
+    %% Model-only Android SoC falls back to ARM MIDR vendor
+    TopoModelOnly = silico_cpu:normalize_raw(
+        maps:without([android_soc_manufacturer], AndroidRaw#{android_soc_model => <<"MT6989">>}),
+        pure_erlang
+    ),
+    ?assertEqual(<<"MT6989">>, maps:get(brand, maps:get(host, TopoModelOnly))),
+    ?assertEqual(<<"ARM">>, maps:get(vendor, maps:get(host, TopoModelOnly))).
+
 stdlib_json_encodable_test() ->
     %% Normalized Erlang maps contain only JSON-encodable terms and omit undefined keys
     {ok, Topo} = silico_cpu:topology(),

@@ -24,6 +24,12 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sched.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#endif
 #if defined(__aarch64__) || defined(__riscv)
 #include <sys/auxv.h>
 #endif
@@ -101,6 +107,14 @@ static ERL_NIF_TERM make_host_os(ErlNifEnv *env) {
     return enif_make_atom(env, "unknown");
 #endif
 }
+
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+static uint64_t read_arm64_cntfrq_hz(void) {
+    uint64_t freq = 0;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+}
+#endif
 
 /* ---------------- x86_64 CPUID + XGETBV ---------------- */
 
@@ -768,6 +782,12 @@ static ERL_NIF_TERM probe_macos(ErlNifEnv *env) {
     map_put(env, &root, "vlen_bits", enif_make_uint64(env, 128));
     if (sysctl_u64("hw.optional.arm.sme_max_svl_b", &v) && v > 0) {
         map_put(env, &root, "sme_svl_bits", enif_make_uint64(env, v * 8));
+    }
+    {
+        uint64_t cntfrq = read_arm64_cntfrq_hz();
+        if (cntfrq > 0) {
+            map_put(env, &root, "cntfrq_hz", enif_make_uint64(env, cntfrq));
+        }
     }
 #elif defined(__x86_64__)
     ERL_NIF_TERM x_vendor = enif_make_atom(env, "undefined");
@@ -1669,6 +1689,145 @@ static void probe_linux_riscv_hwprobe(ErlNifEnv *env, ERL_NIF_TERM *root) {
 
 #endif /* __riscv */
 
+static int trim_prop_line(char *buf, size_t n) {
+    size_t len = 0;
+    while (len < n && buf[len] != '\0' && buf[len] != '\n' && buf[len] != '\r') {
+        len++;
+    }
+    size_t start = 0;
+    while (start < len && (buf[start] == ' ' || buf[start] == '\t')) {
+        start++;
+    }
+    while (len > start && (buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+        len--;
+    }
+    size_t out_len = len - start;
+    if (out_len == 0) return 0;
+    if (start > 0) memmove(buf, buf + start, out_len);
+    buf[out_len] = '\0';
+    return 1;
+}
+
+#if defined(__ANDROID__)
+static int read_android_prop(const char *key, char *buf, size_t cap) {
+    if (!key || !buf || cap < 2) return 0;
+    char raw[PROP_VALUE_MAX + 1];
+    memset(raw, 0, sizeof(raw));
+    int n = __system_property_get(key, raw);
+    if (n <= 0) return 0;
+    size_t copy_len = (size_t)n;
+    if (copy_len >= sizeof(raw)) copy_len = sizeof(raw) - 1;
+    if (copy_len >= cap) copy_len = cap - 1;
+    memcpy(buf, raw, copy_len);
+    buf[copy_len] = '\0';
+    return trim_prop_line(buf, copy_len);
+}
+#else
+static int read_android_prop(const char *key, char *buf, size_t cap) {
+    if (!key || !buf || cap < 2) return 0;
+    size_t key_len = strlen(key);
+    if (key_len == 0 || key_len >= 64) return 0;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return 0;
+    (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 0;
+    }
+
+    int rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (rc == 0) rc = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    if (rc == 0) rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    if (rc != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 0;
+    }
+
+    char exe_buf[] = "/system/bin/getprop";
+    char key_buf[64];
+    memcpy(key_buf, key, key_len + 1);
+    char *argv[3];
+    argv[0] = exe_buf;
+    argv[1] = key_buf;
+    argv[2] = NULL;
+    char *envp[1];
+    envp[0] = NULL;
+
+    pid_t pid = 0;
+    int spawn_rc = posix_spawn(&pid, exe_buf, &actions, NULL, argv, envp);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+    if (spawn_rc != 0) {
+        close(pipefd[0]);
+        return 0;
+    }
+
+    size_t n = 0;
+    size_t discarded = 0;
+    size_t max_read = cap - 1;
+    for (;;) {
+        if (n < max_read) {
+            ssize_t r = read(pipefd[0], buf + n, max_read - n);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+            n += (size_t)r;
+        } else {
+            char discard[64];
+            ssize_t r = read(pipefd[0], discard, sizeof(discard));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+            discarded += (size_t)r;
+            if (discarded >= 4096) break;
+        }
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 0;
+    }
+
+    buf[n] = '\0';
+    return trim_prop_line(buf, n);
+}
+#endif
+
+static void probe_linux_android_props(ErlNifEnv *env, ERL_NIF_TERM *root) {
+#if !defined(__ANDROID__)
+    if (access("/system/bin/getprop", X_OK) != 0) {
+        return;
+    }
+#endif
+    char val[256];
+    if (read_android_prop("ro.product.model", val, sizeof(val))) {
+        map_put(env, root, "android_product_model", make_bin(env, val));
+    }
+    if (read_android_prop("ro.soc.manufacturer", val, sizeof(val))) {
+        map_put(env, root, "android_soc_manufacturer", make_bin(env, val));
+    }
+    if (read_android_prop("ro.soc.model", val, sizeof(val))) {
+        map_put(env, root, "android_soc_model", make_bin(env, val));
+    }
+}
+
 static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     ERL_NIF_TERM root = enif_make_new_map(env);
     map_put(env, &root, "os", make_host_os(env));
@@ -1676,7 +1835,9 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     map_put(env, &root, "endian", make_host_endian(env));
     map_put(env, &root, "ptr_bits", enif_make_uint64(env, (uint64_t)(sizeof(void *) * 8)));
 
-#if defined(__GLIBC__) && !defined(__UCLIBC__)
+#if defined(__ANDROID__)
+    map_put(env, &root, "libc_abi", make_bin(env, "bionic"));
+#elif defined(__GLIBC__) && !defined(__UCLIBC__)
     char abi_buf[64];
     snprintf(abi_buf, sizeof(abi_buf), "gnu%s", gnu_get_libc_version());
     map_put(env, &root, "libc_abi", make_bin(env, abi_buf));
@@ -1913,6 +2074,7 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
             map_put(env, &root, "dt_model", make_bin(env, dt_model));
         }
     }
+    probe_linux_android_props(env, &root);
 
     /* Arch-specific kernel hardware capabilities */
 #if defined(__aarch64__)
@@ -1920,6 +2082,13 @@ static ERL_NIF_TERM probe_linux(ErlNifEnv *env) {
     unsigned long hwcap2 = getauxval(AT_HWCAP2);
     map_put(env, &root, "linux_hwcap", enif_make_uint64(env, (uint64_t)hwcap));
     map_put(env, &root, "linux_hwcap2", enif_make_uint64(env, (uint64_t)hwcap2));
+
+    {
+        uint64_t cntfrq = read_arm64_cntfrq_hz();
+        if (cntfrq > 0) {
+            map_put(env, &root, "cntfrq_hz", enif_make_uint64(env, cntfrq));
+        }
+    }
 
     /* SVE vector width (prctl PR_SVE_GET_VL = 51) vs SME streaming width (PR_SME_GET_VL = 64).
        Do not fabricate vlen_bits = 128 when HWCAP_SVE is set and prctl fails (matches pure_erlang). */

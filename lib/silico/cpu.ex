@@ -250,7 +250,8 @@ defmodule Silico.CPU do
         features: Map.get(isa, :features, []),
         vendor_extensions: Map.get(isa, :vendor_extensions, []),
         vlen_bits: u(Map.get(isa, :vlen_bits)),
-        sme_svl_bits: u(Map.get(isa, :sme_svl_bits))
+        sme_svl_bits: u(Map.get(isa, :sme_svl_bits)),
+        cntfrq_hz: u(Map.get(isa, :cntfrq_hz))
       },
       is_hybrid: topo.is_hybrid,
       logical_cpus: topo.logical_cpus,

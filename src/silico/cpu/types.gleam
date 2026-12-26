@@ -92,6 +92,7 @@ pub type Isa {
     vendor_extensions: List(String),
     vlen_bits: Result(Int, Nil),
     sme_svl_bits: Result(Int, Nil),
+    cntfrq_hz: Result(Int, Nil),
   )
 }
 

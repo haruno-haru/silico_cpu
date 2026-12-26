@@ -6,8 +6,12 @@
     parse_auxv/3,
     apply_auxv/3,
     parse_cgroup_v1_cpu_path/1,
+    parse_dt_be_uint/1,
     read_file_prefix/2
 ]).
+
+-define(ANDROID_GETPROP_PATH, "/system/bin/getprop").
+-define(ANDROID_GETPROP_TIMEOUT_MS, 1000).
 
 -spec probe_raw() -> {ok, map()} | {error, term()}.
 probe_raw() ->
@@ -51,8 +55,10 @@ do_probe(CpuIds) ->
     },
     Base0a = apply_auxv(Base0, Arch, Auxv),
     Base0b = probe_arm64_vector_lengths(Base0a, Arch),
-    Base0c = maybe_put_dt_string(Base0b, dt_model, "/proc/device-tree/model"),
-    Base1 = maybe_put_cpulist(Base0c, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
+    Base0c = probe_arm64_cntfrq(Base0b, Arch),
+    Base0d = maybe_put_dt_string(Base0c, dt_model, "/proc/device-tree/model"),
+    Base0e = probe_android_props(Base0d),
+    Base1 = maybe_put_cpulist(Base0e, intel_core_cpu_ids, "/sys/devices/cpu_core/cpus"),
     Base2 = maybe_put_cpulist(Base1, intel_atom_cpu_ids, "/sys/devices/cpu_atom/cpus"),
     Base3 = maybe_put_cpulist(Base2, intel_lowpower_cpu_ids, "/sys/devices/cpu_lowpower/cpus"),
     probe_cgroup(Base3).
@@ -347,6 +353,106 @@ probe_arm64_vector_lengths(Base0, aarch64) ->
     end;
 probe_arm64_vector_lengths(Base0, _) ->
     Base0.
+
+probe_arm64_cntfrq(Base0, aarch64) ->
+    case read_file_prefix("/proc/device-tree/timer/clock-frequency", 9) of
+        {ok, Bin} ->
+            case parse_dt_be_uint(Bin) of
+                {ok, Freq} -> Base0#{cntfrq_hz => Freq};
+                error -> Base0
+            end;
+        _ ->
+            Base0
+    end;
+probe_arm64_cntfrq(Base0, _) ->
+    Base0.
+
+-spec parse_dt_be_uint(binary()) -> {ok, pos_integer()} | error.
+parse_dt_be_uint(<<Val:32/unsigned-big>>) when Val > 0 ->
+    {ok, Val};
+parse_dt_be_uint(<<Val:64/unsigned-big>>) when Val > 0 ->
+    {ok, Val};
+parse_dt_be_uint(_) ->
+    error.
+
+probe_android_props(Map0) ->
+    case filelib:is_file(?ANDROID_GETPROP_PATH) of
+        false ->
+            Map0;
+        true ->
+            M1 = maybe_put_android_prop(Map0, android_product_model, "ro.product.model"),
+            M2 = maybe_put_android_prop(M1, android_soc_manufacturer, "ro.soc.manufacturer"),
+            maybe_put_android_prop(M2, android_soc_model, "ro.soc.model")
+    end.
+
+maybe_put_android_prop(Map, Key, PropName) ->
+    case run_android_getprop(PropName) of
+        {ok, Bin} ->
+            FirstLine =
+                case binary:split(Bin, [<<"\r\n">>, <<"\n">>, <<"\r">>]) of
+                    [H | _] -> H;
+                    _ -> Bin
+                end,
+            case silico_cpu_normalize:clean_dt_string(FirstLine) of
+                undefined -> Map;
+                Clean -> Map#{Key => Clean}
+            end;
+        error ->
+            Map
+    end.
+
+run_android_getprop(PropName) ->
+    Parent = self(),
+    Ref = make_ref(),
+    {Pid, MonRef} = spawn_monitor(fun() ->
+        Parent ! {Ref, exec_android_getprop(PropName)}
+    end),
+    receive
+        {Ref, Result} ->
+            demonitor(MonRef, [flush]),
+            Result;
+        {'DOWN', MonRef, process, Pid, _Reason} ->
+            error
+    after ?ANDROID_GETPROP_TIMEOUT_MS + 250 ->
+        exit(Pid, kill),
+        receive
+            {'DOWN', MonRef, process, Pid, _} -> ok
+        end,
+        receive
+            {Ref, _} -> ok
+        after 0 ->
+            ok
+        end,
+        error
+    end.
+
+exec_android_getprop(PropName) ->
+    try
+        Port = erlang:open_port(
+            {spawn_executable, ?ANDROID_GETPROP_PATH},
+            [{args, [PropName]}, binary, exit_status, hide, use_stdio]
+        ),
+        collect_getprop_port(Port, [], 0)
+    catch
+        _:_ ->
+            error
+    end.
+
+collect_getprop_port(Port, Acc, Bytes) ->
+    receive
+        {Port, {data, Chunk}} ->
+            case Bytes < 512 of
+                true -> collect_getprop_port(Port, [Chunk | Acc], Bytes + byte_size(Chunk));
+                false -> collect_getprop_port(Port, Acc, Bytes)
+            end;
+        {Port, {exit_status, 0}} ->
+            {ok, iolist_to_binary(lists:reverse(Acc))};
+        {Port, {exit_status, _Status}} ->
+            error
+    after ?ANDROID_GETPROP_TIMEOUT_MS ->
+        try erlang:port_close(Port) catch _:_ -> ok end,
+        error
+    end.
 
 -spec parse_cpulist(string() | binary()) -> [non_neg_integer()].
 parse_cpulist(Bin) when is_binary(Bin) ->

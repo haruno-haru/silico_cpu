@@ -12,6 +12,8 @@
     decode_riscv_microarch/3,
     decode_riscv_microarch/4,
     decode_riscv_marchid/3,
+    decode_android_soc/2,
+    decode_android_soc/3,
     clean_dt_string/1,
     parse_size_bytes/1
 ]).
@@ -44,7 +46,11 @@ normalize(Raw, Method) when is_map(Raw) ->
 %% ---------------- Host & Memory ----------------
 
 build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
-    Brand0 = first_bin(maps:get(brand, Raw, undefined), maps:get(brand, ProcInfo, undefined)),
+    {AndroidBrand, AndroidVendor} = infer_android_host(Raw),
+    Brand0 = first_bin(
+        maps:get(brand, Raw, undefined),
+        first_bin(AndroidBrand, maps:get(brand, ProcInfo, undefined))
+    ),
     Brand =
         case {Brand0, Arch} of
             {B, _} when is_binary(B), byte_size(B) > 0 ->
@@ -54,7 +60,10 @@ build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
             _ ->
                 undefined
         end,
-    Vendor0 = first_bin(maps:get(vendor, Raw, undefined), maps:get(vendor, ProcInfo, undefined)),
+    Vendor0 = first_bin(
+        maps:get(vendor, Raw, undefined),
+        first_bin(AndroidVendor, maps:get(vendor, ProcInfo, undefined))
+    ),
     Vendor =
         case {Vendor0, Arch} of
             {V, _} when is_binary(V), byte_size(V) > 0 ->
@@ -77,6 +86,89 @@ build_host(Raw, ProcInfo, Topo, Os, Arch, Endian, PtrBits) ->
     case maps:get(libc_abi, Raw, undefined) of
         Abi when is_binary(Abi), byte_size(Abi) > 0 -> Base#{libc_abi => Abi};
         _ -> Base
+    end.
+
+infer_android_host(Raw) ->
+    decode_android_soc(
+        maps:get(android_soc_manufacturer, Raw, undefined),
+        maps:get(android_soc_model, Raw, undefined),
+        maps:get(android_product_model, Raw, undefined)
+    ).
+
+-spec decode_android_soc(binary() | undefined, binary() | undefined) ->
+    {binary() | undefined, binary() | undefined}.
+decode_android_soc(SocMfr, SocModel) ->
+    decode_android_soc(SocMfr, SocModel, undefined).
+
+-spec decode_android_soc(binary() | undefined, binary() | undefined, binary() | undefined) ->
+    {binary() | undefined, binary() | undefined}.
+decode_android_soc(SocMfr0, SocModel0, ProductModel0) ->
+    SocMfr = sanitize_utf8_bin(SocMfr0),
+    SocModel = sanitize_utf8_bin(SocModel0),
+    ProductModel = sanitize_utf8_bin(ProductModel0),
+    case decode_google_tensor_soc(SocMfr, SocModel) of
+        {Brand, Vendor} ->
+            {Brand, Vendor};
+        undefined ->
+            Brand =
+                case {SocMfr, SocModel, ProductModel} of
+                    {Mfr, Model, _} when is_binary(Mfr), is_binary(Model) ->
+                        case has_vendor_prefix(Model, Mfr) of
+                            true -> Model;
+                            false -> <<Mfr/binary, " ", Model/binary>>
+                        end;
+                    {undefined, Model, _} when is_binary(Model) ->
+                        Model;
+                    {_, undefined, Prod} when is_binary(Prod) ->
+                        Prod;
+                    _ ->
+                        undefined
+                end,
+            {Brand, SocMfr}
+    end.
+
+decode_google_tensor_soc(SocMfr, SocModel) when is_binary(SocModel) ->
+    AllowGoogle =
+        case SocMfr of
+            undefined -> true;
+            M -> ascii_lowercase(M) =:= <<"google">>
+        end,
+    case AllowGoogle of
+        true ->
+            case ascii_lowercase(SocModel) of
+                <<"gs101">> -> {<<"Google Tensor">>, <<"Google">>};
+                <<"gs201">> -> {<<"Google Tensor G2">>, <<"Google">>};
+                <<"gs301">> -> {<<"Google Tensor G3">>, <<"Google">>};
+                <<"gs401">> -> {<<"Google Tensor G4">>, <<"Google">>};
+                <<"gs501">> -> {<<"Google Tensor G5">>, <<"Google">>};
+                _ -> undefined
+            end;
+        false ->
+            undefined
+    end;
+decode_google_tensor_soc(_, _) ->
+    undefined.
+
+has_vendor_prefix(Model, Mfr) ->
+    MLen = byte_size(Mfr),
+    case byte_size(Model) >= MLen of
+        false ->
+            false;
+        true ->
+            LowerModel = ascii_lowercase(Model),
+            LowerMfr = ascii_lowercase(Mfr),
+            case binary:part(LowerModel, 0, MLen) =:= LowerMfr of
+                false ->
+                    false;
+                true ->
+                    case byte_size(Model) =:= MLen of
+                        true ->
+                            true;
+                        false ->
+                            Sep = binary:at(Model, MLen),
+                            Sep =:= $\s orelse Sep =:= $- orelse Sep =:= $_
+                    end
+            end
     end.
 
 infer_arm_vendor(Raw, ProcInfo, Topo) ->
@@ -370,11 +462,18 @@ build_isa(Raw, ProcInfo, Arch, Endian) ->
                         end
                 end
         end,
-    case {Arch, maps:get(sme_svl_bits, Raw, undefined)} of
-        {aarch64, S} when is_integer(S), S > 0 ->
-            Base1#{sme_svl_bits => S};
+    Base2 =
+        case {Arch, maps:get(sme_svl_bits, Raw, undefined)} of
+            {aarch64, S} when is_integer(S), S > 0 ->
+                Base1#{sme_svl_bits => S};
+            _ ->
+                Base1
+        end,
+    case {Arch, maps:get(cntfrq_hz, Raw, undefined)} of
+        {aarch64, F} when is_integer(F), F > 0 ->
+            Base2#{cntfrq_hz => F};
         _ ->
-            Base1
+            Base2
     end.
 
 extract_isa_features(Raw, ProcInfo, aarch64) ->
@@ -2386,7 +2485,8 @@ capabilities(#{host := Host, memory := Mem, isa := Isa, topology := Topo, affini
     M1 = maybe_put_def(M0, <<"cpu.isa">>, maps:get(profile, Isa, undefined)),
     M2 = maybe_put_def(M1, <<"cpu.vlen_bits">>, maps:get(vlen_bits, Isa, undefined)),
     M3 = maybe_put_def(M2, <<"cpu.sme_svl_bits">>, maps:get(sme_svl_bits, Isa, undefined)),
-    M4 = maybe_put_def(M3, <<"cpu.brand">>, maps:get(brand, Host, undefined)),
+    M3a = maybe_put_def(M3, <<"cpu.cntfrq_hz">>, maps:get(cntfrq_hz, Isa, undefined)),
+    M4 = maybe_put_def(M3a, <<"cpu.brand">>, maps:get(brand, Host, undefined)),
     M5 = maybe_put_def(M4, <<"cpu.vendor">>, maps:get(vendor, Host, undefined)),
     M6 = maybe_put_def(M5, <<"mem.page_size">>, maps:get(page_size, Mem, undefined)),
     M7 = maybe_put_def(M6, <<"mem.cache_line_size">>, maps:get(cache_line_size, Mem, undefined)),
@@ -2517,7 +2617,7 @@ format_topology(#{probe := Probe, host := Host, memory := Mem, isa := Isa, topol
         "Silico.CPU (~s/~s, method=~s)~n"
         "~s"
         "  Memory:   page=~s, cache_line=~s, model=~s~n"
-        "  ISA:      profile=~s, features=[~s]~s~s~n"
+        "  ISA:      profile=~s, features=[~s]~s~s~s~n"
         "  CPUs:     logical=~B, physical=~B, hybrid=~s~n"
         "  Affinity: cpus=~s~s, model=~s~n",
         [
@@ -2532,6 +2632,7 @@ format_topology(#{probe := Probe, host := Host, memory := Mem, isa := Isa, topol
             string:join([atom_to_list(F) || F <- maps:get(features, Isa, [])], ","),
             format_opt_bits(" vlen=", maps:get(vlen_bits, Isa, undefined)),
             format_opt_bits(" sme_svl=", maps:get(sme_svl_bits, Isa, undefined)),
+            format_opt_hz(" cntfrq=", maps:get(cntfrq_hz, Isa, undefined)),
             maps:get(logical_cpus, Topo, 0),
             maps:get(physical_cores, Topo, 0),
             maps:get(is_hybrid, Topo, false),
@@ -2579,6 +2680,16 @@ format_topology(#{probe := Probe, host := Host, memory := Mem, isa := Isa, topol
 
 format_opt_bits(_Prefix, undefined) -> "";
 format_opt_bits(Prefix, Bits) -> Prefix ++ integer_to_list(Bits) ++ "b".
+
+format_opt_hz(_Prefix, undefined) -> "";
+format_opt_hz(Prefix, Hz) when Hz >= 1000000, (Hz rem 1000000) =:= 0 ->
+    io_lib:format("~s~BMHz", [Prefix, Hz div 1000000]);
+format_opt_hz(Prefix, Hz) when Hz >= 1000000 ->
+    io_lib:format("~s~.2fMHz", [Prefix, Hz / 1000000.0]);
+format_opt_hz(Prefix, Hz) when Hz >= 1000, (Hz rem 1000) =:= 0 ->
+    io_lib:format("~s~BkHz", [Prefix, Hz div 1000]);
+format_opt_hz(Prefix, Hz) ->
+    Prefix ++ integer_to_list(Hz) ++ "Hz".
 
 format_opt_int(_Prefix, undefined) -> "";
 format_opt_int(Prefix, N) -> Prefix ++ integer_to_list(N).

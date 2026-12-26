@@ -460,4 +460,119 @@ defmodule Silico.CPUTest do
       assert [%PerfLevel{microarch: ^expected_microarch}] = from_proc.perf_levels
     end
   end
+
+  test "exposes ARM64 cntfrq_hz on live hosts, fixtures, capabilities, and JSON" do
+    assert {:ok, %Topology{} = live} = CPU.topology()
+
+    case {live.host.arch, live.probe.method} do
+      {:aarch64, :nif} ->
+        assert is_integer(live.isa.cntfrq_hz) and live.isa.cntfrq_hz > 0
+        assert {:ok, caps} = CPU.capabilities(live)
+        assert caps["cpu.cntfrq_hz"] == live.isa.cntfrq_hz
+
+        if Code.ensure_loaded?(JSON) do
+          decoded = live |> JSON.encode!() |> JSON.decode!()
+          assert decoded["isa"]["cntfrq_hz"] == live.isa.cntfrq_hz
+        end
+
+      _ ->
+        :ok
+    end
+
+    arm_raw = %{
+      os: :linux,
+      arch: :aarch64,
+      endian: :little,
+      ptr_bits: 64,
+      cntfrq_hz: 54_000_000,
+      beam_cpus: [%{id: 0, online: true, schedulable: true, package_id: 0, core_id: 0}]
+    }
+
+    arm_topo = :silico_cpu.normalize_raw(arm_raw, :nif) |> CPU.from_erlang()
+    assert arm_topo.isa.cntfrq_hz == 54_000_000
+    assert {:ok, arm_caps} = CPU.capabilities(arm_topo)
+    assert arm_caps["cpu.cntfrq_hz"] == 54_000_000
+
+    if Code.ensure_loaded?(JSON) do
+      decoded = arm_topo |> JSON.encode!() |> JSON.decode!()
+      assert decoded["isa"]["cntfrq_hz"] == 54_000_000
+    end
+
+    x86_topo =
+      :silico_cpu.normalize_raw(%{arm_raw | arch: :x86_64}, :nif)
+      |> CPU.from_erlang()
+
+    assert x86_topo.isa.cntfrq_hz == nil
+
+    assert {:ok, %Topology{} = beam_topo} = CPU.topology(method: :beam)
+    assert beam_topo.isa.cntfrq_hz == nil
+  end
+
+  test "normalizes Android Google Tensor GS101..GS501 and generic SoC brand/vendor" do
+    base = %{
+      os: :linux,
+      arch: :aarch64,
+      endian: :little,
+      ptr_bits: 64,
+      page_size: 4096,
+      cntfrq_hz: 24_576_000,
+      linux_cpus: [
+        %{
+          id: 0,
+          online: true,
+          schedulable: true,
+          package_id: 0,
+          die_id: 0,
+          core_id: 0,
+          midr: 0x412FD050,
+          caches: []
+        }
+      ],
+      affinity_cpu_ids: [0]
+    }
+
+    for {soc_id, expected_brand} <- [
+          {"GS101", "Google Tensor"},
+          {"GS201", "Google Tensor G2"},
+          {"GS301", "Google Tensor G3"},
+          {"GS401", "Google Tensor G4"},
+          {"GS501", "Google Tensor G5"}
+        ] do
+      topo =
+        base
+        |> Map.merge(%{
+          android_product_model: "Generic Handset",
+          android_soc_manufacturer: "Google",
+          android_soc_model: soc_id
+        })
+        |> :silico_cpu.normalize_raw(:nif)
+        |> CPU.from_erlang()
+
+      assert topo.host.brand == expected_brand
+      assert topo.host.vendor == "Google"
+      assert topo.isa.cntfrq_hz == 24_576_000
+    end
+
+    generic =
+      base
+      |> Map.merge(%{
+        android_product_model: "Generic Handset",
+        android_soc_manufacturer: "Qualcomm",
+        android_soc_model: "SM8650"
+      })
+      |> :silico_cpu.normalize_raw(:pure_erlang)
+      |> CPU.from_erlang()
+
+    assert generic.host.brand == "Qualcomm SM8650"
+    assert generic.host.vendor == "Qualcomm"
+
+    product_fallback =
+      base
+      |> Map.put(:android_product_model, "Generic Handset")
+      |> :silico_cpu.normalize_raw(:pure_erlang)
+      |> CPU.from_erlang()
+
+    assert product_fallback.host.brand == "Generic Handset"
+    assert product_fallback.host.vendor == "ARM"
+  end
 end
