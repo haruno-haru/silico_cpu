@@ -4,7 +4,7 @@ defmodule SilicoCpu.MixProject do
   def project do
     [
       app: :silico_cpu,
-      version: "0.1.5",
+      version: "0.1.6",
       elixir: "~> 1.15",
       start_permanent: Mix.env() == :prod,
       compilers: [:silico_cpu_nif | Mix.compilers()],
@@ -61,7 +61,7 @@ defmodule SilicoCpu.MixProject do
     [
       main: "readme",
       source_url: "https://github.com/haruno-haru/silico_cpu",
-      source_ref: "v0.1.5",
+      source_ref: "v0.1.6",
       extras: ["README.md", "CHANGELOG.md", "LICENSE"]
     ]
   end

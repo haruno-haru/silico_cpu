@@ -2,6 +2,12 @@
 
 All notable changes to `silico_cpu` are documented in this file.
 
+## [0.1.6] - 2026-12-26
+
+### Added
+- ARM64 architectural counter frequency probing (`cntfrq_hz` via `CNTFRQ_EL0` / Linux sysfs / DeviceTree) exposed consistently across Erlang, Elixir, and Gleam types with full C NIF and `pure_erlang` parity.
+- Android SoC host and CPU vendor/model detection (DeviceTree/sysfs and `ro.soc.*` / `ro.hardware` normalization) across both C NIF and `pure_erlang` backends.
+
 ## [0.1.5] - 2026-12-24
 
 ### Added

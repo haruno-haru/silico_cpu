@@ -267,7 +267,7 @@ iex> Silico.CPU.topology()
 ```elixir
 # mix.exs
 def deps do
-  [{:silico_cpu, "~> 0.1.5"}]
+  [{:silico_cpu, "~> 0.1.6"}]
 end
 ```
 
@@ -290,7 +290,7 @@ json = Jason.encode!(topo)                             # also supports Elixir 1.
 
 ```erlang
 %% rebar.config
-{deps, [{silico_cpu, "0.1.5"}]}.
+{deps, [{silico_cpu, "0.1.6"}]}.
 ```
 
 ```erlang
