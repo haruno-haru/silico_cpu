@@ -2755,6 +2755,31 @@ drain_headers(Sock) ->
         _ -> ok
     end.
 
+format_topology_l2_cache_size_formatting_test() ->
+    lists:foreach(
+        fun({L2Bytes, Expected}) ->
+            Raw = #{
+                os => linux,
+                arch => x86_64,
+                endian => little,
+                ptr_bits => 64,
+                l2_bytes => L2Bytes,
+                beam_cpus => [#{id => 0, online => true, schedulable => true, package_id => 0, core_id => 0}]
+            },
+            Topo = silico_cpu:normalize_raw(Raw, nif),
+            {ok, Summary} = silico_cpu:format_topology(Topo),
+            ?assert(binary:match(Summary, Expected) =/= nomatch)
+        end,
+        [
+            {1048576, <<"L2=1MiB">>},
+            {1310720, <<"L2=1.25MiB">>},
+            {1572864, <<"L2=1.50MiB">>},
+            {2097152, <<"L2=2MiB">>},
+            {524288, <<"L2=512KiB">>},
+            {1500, <<"L2=1500B">>}
+        ]
+    ).
+
 tmp_base_dir() ->
     case os:getenv("TMPDIR") of
         false -> "/tmp";

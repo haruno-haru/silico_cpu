@@ -2698,9 +2698,14 @@ format_opt_mhz(undefined) -> "";
 format_opt_mhz(Khz) -> io_lib:format(" max=~.2fGHz", [Khz / 1000000.0]).
 
 format_opt_bytes(_Prefix, undefined) -> "";
-format_opt_bytes(Prefix, B) when B >= 1048576 -> io_lib:format("~s~BMiB", [Prefix, B div 1048576]);
-format_opt_bytes(Prefix, B) when B >= 1024 -> io_lib:format("~s~BKiB", [Prefix, B div 1024]);
-format_opt_bytes(Prefix, B) -> Prefix ++ integer_to_list(B) ++ "B".
+format_opt_bytes(Prefix, B) when B >= 1048576, (B rem 1048576) =:= 0 ->
+    io_lib:format("~s~BMiB", [Prefix, B div 1048576]);
+format_opt_bytes(Prefix, B) when B >= 1048576 ->
+    io_lib:format("~s~.2fMiB", [Prefix, B / 1048576.0]);
+format_opt_bytes(Prefix, B) when B >= 1024, (B rem 1024) =:= 0 ->
+    io_lib:format("~s~BKiB", [Prefix, B div 1024]);
+format_opt_bytes(Prefix, B) ->
+    Prefix ++ integer_to_list(B) ++ "B".
 
 format_opt_bin(_Prefix, undefined) -> "";
 format_opt_bin(Prefix, Bin) -> Prefix ++ binary_to_list(Bin).
